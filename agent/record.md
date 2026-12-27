@@ -18,6 +18,7 @@ Times are UTC, 2026-12-27, taken from command output (approximate where marked ~
 | 18:41 | **Guest driver is on the real GPU**: Android reports "Venus (Tesla T4)". Boot hung at first: ANGLE polled a fence fd of -1 forever. The driver no longer offers exportable fences, so ANGLE waits on Vulkan fences. |
 | 18:45 | **Android boots in 6 to 9 s and Settings scrolls at a steady 60 fps on the GPU** (1.5% janky frames). |
 | 18:46 | CPU check found the window at 87% of a core: display `:100` only has emulated OpenGL (llvmpipe). It now copies the picture directly there: 24%. |
+| 18:55 | **Chromium plays the WebGPU game (Spawn, Comet Night 7) at 60 fps**, WebGPU on Vulkan on the Tesla T4. A compute test returned 1M correct values. Mouse, wheel and keyboard work; games ignored keys until the agent also sent the physical key number. |
 
 ## CPU and memory
 
@@ -27,6 +28,9 @@ Times are UTC, 2026-12-27, taken from command output (approximate where marked ~
 | --- | --- | --- | --- | --- | --- |
 | Home screen, still | 9.5% / 467 | 8.6% / 313 | 0.8% / 39 | 3.2% / 55 | - |
 | Settings, scrolling | 45.7% / 481 | 11.4% / 354 | 1.2% / 38 | 24.4% / 66 | 60.0 |
+| Chromium, WebGPU game | 104.2% / 1482 | 26.7% / 766 | 3.7% / 37 | 26.5% / 66 | 60.0 |
+
+The game used 39% of the GPU and 632 MiB of its memory.
 
 ## Screenshots
 
@@ -38,6 +42,7 @@ Taken from display `:100`, stored in `agent/recimage/`.
 | ![](recimage/02-app-drawer.png) | App drawer |
 | ![](recimage/03-about-android16.png) | Settings, about page |
 | ![](recimage/04-gpu-settings.png) | Settings drawn by the GPU at 60 fps |
+| ![](recimage/05-webgpu-game.png) | WebGPU game in Chromium, 60 fps |
 
 ## Decisions and limits
 
@@ -47,3 +52,4 @@ Taken from display `:100`, stored in `agent/recimage/`.
 - Android SDK/NDK is not installed: the install step, which accepted the SDK licences, was refused. Building with open-source parts (clang, lld, AOSP headers) instead.
 - Apps (user decision): tests use Chromium. The released image has only Firefox Nightly and an open-source file manager. Camera, mic and sound are tested on virtual devices.
 - Chromium test (user request): unsafe WebGPU on, Vulkan backend, game https://www.spawn.co/@ecoo/comet-night-7, with CPU and memory measured.
+- Open: Chromium's newer drawing engine (Skia Graphite) needs ETC2 textures, which NVIDIA desktop GPUs lack, and stops without them. Tests run with `--disable-features=SkiaGraphite` until the guest driver emulates ETC2.

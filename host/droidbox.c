@@ -176,7 +176,14 @@ static int android_key(SDL_Scancode s) {
     if (s >= SDL_SCANCODE_A && s <= SDL_SCANCODE_Z) return 29 + (s - SDL_SCANCODE_A);
     if (s >= SDL_SCANCODE_1 && s <= SDL_SCANCODE_9) return 8 + (s - SDL_SCANCODE_1);
     if (s >= SDL_SCANCODE_F2 && s <= SDL_SCANCODE_F12) return 132 + (s - SDL_SCANCODE_F2);
+    if (s >= SDL_SCANCODE_KP_1 && s <= SDL_SCANCODE_KP_9) return 145 + (s - SDL_SCANCODE_KP_1);
     switch (s) {
+    case SDL_SCANCODE_KP_0: return 144;
+    case SDL_SCANCODE_KP_DIVIDE: return 154;
+    case SDL_SCANCODE_KP_MULTIPLY: return 155;
+    case SDL_SCANCODE_KP_MINUS: return 156;
+    case SDL_SCANCODE_KP_PLUS: return 157;
+    case SDL_SCANCODE_KP_PERIOD: return 158;
     case SDL_SCANCODE_0: return 7;
     case SDL_SCANCODE_RETURN: return 66;
     case SDL_SCANCODE_KP_ENTER: return 160;
@@ -217,6 +224,20 @@ static int android_key(SDL_Scancode s) {
     case SDL_SCANCODE_VOLUMEDOWN: return 25;
     default: return 0;
     }
+}
+
+/* The physical key as Linux numbers it. Web games read this one (KeyboardEvent.code), not the letter.
+ * SDL numbers keys as USB does; the table is Linux's own USB table. */
+static int linux_key(SDL_Scancode s) {
+    static const unsigned char keys[] = {
+        0,  0,  0,  0,  30, 48, 46, 32, 18, 33, 34, 35, 23,  36,  37,  38,  50,  49,  24, 25, 16,
+        19, 31, 20, 22, 47, 17, 45, 21, 44, 2,  3,  4,  5,   6,   7,   8,   9,   10,  11, 28, 1,
+        14, 15, 57, 12, 13, 26, 27, 43, 43, 39, 40, 41, 51,  52,  53,  58,  59,  60,  61, 62, 63,
+        64, 65, 66, 67, 68, 87, 88, 99, 70, 119, 110, 102, 104, 111, 107, 109, 106, 105, 108, 103,
+        69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71,  72,  73,  82,  83,  86};
+    static const unsigned char modifiers[] = {29, 42, 56, 125, 97, 54, 100, 126};
+    if (s >= SDL_SCANCODE_LCTRL && s <= SDL_SCANCODE_RGUI) return modifiers[s - SDL_SCANCODE_LCTRL];
+    return (size_t)s < sizeof(keys) ? keys[s] : 0;
 }
 
 static int android_meta(Uint16 m) {
@@ -337,7 +358,7 @@ int main(int argc, char **argv) {
         } else if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
             int key = android_key(e.key.keysym.scancode);
             if (key)
-                send_input((struct dbx_input){.type = DBX_KEY, .code = key,
+                send_input((struct dbx_input){.type = DBX_KEY, .code = key, .x = linux_key(e.key.keysym.scancode),
                                               .action = e.type == SDL_KEYDOWN ? ACTION_DOWN : ACTION_UP,
                                               .a = android_meta(e.key.keysym.mod), .b = e.key.repeat});
         }

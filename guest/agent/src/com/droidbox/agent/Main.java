@@ -22,7 +22,8 @@ public final class Main {
 
     private static Object inputManager;
     private static Method inject;
-    private static long touchDown, keyDown;
+    private static long touchDown;
+    private static final long[] keyDown = new long[512]; // when each key went down
     private static boolean touching;
     private static int lastX, lastY;
 
@@ -47,7 +48,7 @@ public final class Main {
 
     private static void handle(int type, int action, int code, int x, int y, int a, int b) {
         if (type == TOUCH) touch(action, x, y);
-        else if (type == KEY) key(action, code, a, b);
+        else if (type == KEY) key(action, code, x, a, b);
         else if (type == SCROLL) scroll(x, y, a / 120f, b / 120f);
     }
 
@@ -97,9 +98,10 @@ public final class Main {
         motion(ACTION_SCROLL, SOURCE_MOUSE, 3 /* mouse */, now, now, c);
     }
 
-    private static void key(int action, int code, int meta, int repeat) {
+    private static void key(int action, int code, int scan, int meta, int repeat) {
         long now = SystemClock.uptimeMillis();
-        if (action == ACTION_DOWN && repeat == 0) keyDown = now;
-        send(new KeyEvent(keyDown, now, action, code, repeat, meta, VIRTUAL_KEYBOARD, 0, 0, SOURCE_KEYBOARD));
+        if (code < 0 || code >= keyDown.length) return;
+        if (action == ACTION_DOWN && repeat == 0) keyDown[code] = now;
+        send(new KeyEvent(keyDown[code], now, action, code, repeat, meta, VIRTUAL_KEYBOARD, scan, 0, SOURCE_KEYBOARD));
     }
 }

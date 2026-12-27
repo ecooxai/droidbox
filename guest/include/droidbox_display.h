@@ -27,6 +27,6 @@ struct dbx_input {
     int32_t type;
     int32_t action; /* MotionEvent or KeyEvent action */
     int32_t code;   /* pointer id, or key code */
-    int32_t x, y;   /* pixels of the guest; for scrolling also where the pointer is */
+    int32_t x, y;   /* pixels of the guest; for scrolling also where the pointer is; key: x is Linux's key number */
     int32_t a, b;   /* key: meta state, repeat count; scroll: horizontal, vertical in 1/120 steps */
 };

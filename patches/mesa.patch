@@ -287,7 +287,7 @@ index 43d4d8b2e55..2ec929be3cf 100644
  
     switch (aspect) {
 diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
-index 1eb8ff7d446..5ed10db7b3c 100644
+index 1eb8ff7d446..3743c1bbe4a 100644
 --- a/src/virtio/vulkan/vn_physical_device.c
 +++ b/src/virtio/vulkan/vn_physical_device.c
 @@ -1087,6 +1087,16 @@ vn_physical_device_init_external_memory(
@@ -307,7 +307,20 @@ index 1eb8ff7d446..5ed10db7b3c 100644
     if (physical_dev->renderer_extensions.EXT_external_memory_dma_buf) {
        physical_dev->external_memory.renderer_handle_type =
           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-@@ -1170,9 +1180,7 @@ vn_physical_device_get_native_extensions(
+@@ -1108,8 +1118,11 @@ vn_physical_device_init_external_fence_handles(
+ {
+    physical_dev->external_fence_handles = 0;
+ 
++   /* droidbox: an exported fd would be -1 (already signaled), which ANGLE
++    * polls forever. Without exportable fences it waits for the VkFence.
++    */
+    if (physical_dev->instance->renderer->info.has_external_sync) {
+-#if !DETECT_OS_WINDOWS
++#if !DETECT_OS_WINDOWS && !DETECT_OS_ANDROID
+       physical_dev->external_fence_handles =
+          VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
+ #endif
+@@ -1170,9 +1183,7 @@ vn_physical_device_get_native_extensions(
        exts->KHR_external_semaphore_fd = true;
  
  #ifdef VK_USE_PLATFORM_ANDROID_KHR
