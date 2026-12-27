@@ -16,9 +16,20 @@ Times are UTC, 2026-12-27, taken from command output (approximate where marked ~
 | 18:13 | **Android 16 boots to completion in 16 s from clean data, no service crash-looping** (software GPU, stock kernel). Needed one check in libcutils patched, in 9 files. |
 | 18:17 | **Android runs in a window on display :100**, booted in 15 s. Own composer module, window app (SDL) and input agent. Drawing is still on the CPU (SwiftShader), about 20 to 47 fps while animating. |
 
+## Screenshots
+
+Taken from display `:100`, stored in `agent/recimage/`.
+
+| Image | Shows |
+| --- | --- |
+| ![](recimage/01-home-in-window.png) | Launcher in the droidbox window (CPU drawing) |
+| ![](recimage/02-app-drawer.png) | App drawer |
+| ![](recimage/03-about-android16.png) | Settings, about page |
+
 ## Decisions and limits
 
 - Test display is `:100` (user request).
 - Builds use all cores (user request): `-j$(nproc)`, 32 here.
 - GPU buffers will be plain shared memory (memfd). Whether the NVIDIA driver can export dma-bufs here is unknown: that check was refused by the permission system.
 - Android SDK/NDK is not installed: the install step, which accepted the SDK licences, was refused. Building with open-source parts (clang, lld, AOSP headers) instead.
+- Apps (user decision): Chromium in place of Chrome, an open-source file manager in place of CX File Explorer, Firefox from Mozilla. Camera, mic and sound are tested on virtual devices.
