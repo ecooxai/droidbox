@@ -1,0 +1,148 @@
+#!/bin/bash
+# droidbox: Android in a window.
+set -euo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+
+usage() { cat <<'U'
+usage: droidbox [run|start|stop|status|shell [COMMAND]|logs]
+
+  run     start Android and its window; closing the window stops Android (the default)
+  start   the same, but return once Android has started
+  stop    stop Android and its window
+  status  say whether Android is running
+  shell   open a shell in Android
+  logs    follow Android's log
+
+Settings (environment):
+  WIDTH, HEIGHT, DPI   screen, 1280 720 160
+  GPU                  auto, host (this machine's GPU) or guest (drawn on the CPU)
+  ADB_PORT             adb listens on 127.0.0.1 at this port, 5555
+  DROIDBOX_DATA        Android's data, ~/.local/share/droidbox/data
+  DROIDBOX_RUN         sockets and logs, $XDG_RUNTIME_DIR/droidbox
+  DROIDBOX_IMAGE       container image, droidbox:release
+  DROIDBOX_CAMERA      use only this camera, for example /dev/video2
+  PULSE_SINK, PULSE_SOURCE   sound devices, the system's defaults
+
+Keys in the window: right click or Esc is Back, middle click or F1 is Home, F11 is full screen.
+U
+}
+
+NAME=${DROIDBOX_NAME:-droidbox}
+IMAGE=${DROIDBOX_IMAGE:-droidbox:release}
+DATA=${DROIDBOX_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/droidbox/data}
+RUN=${DROIDBOX_RUN:-${XDG_RUNTIME_DIR:-$HOME/.cache}/droidbox}
+WIDTH=${WIDTH:-1280}; HEIGHT=${HEIGHT:-720}; DPI=${DPI:-160}; GPU=${GPU:-auto}; ADB_PORT=${ADB_PORT:-5555}
+SERVICES="window camera audio venus gpu"
+
+die() { echo "droidbox: $*" >&2; exit 1; }
+if command docker info >/dev/null 2>&1; then docker() { command docker "$@"; }; else docker() { sudo docker "$@"; }; fi
+running() { [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ]; }
+
+# The kernel parts Android needs: binder, and the older iptables, whose rules netd writes.
+modules() {
+    local want=() m
+    grep -qw binder /proc/filesystems || want+=(binder_linux)
+    for m in ip{,6}table_{filter,nat,mangle,raw} {ipt,ip6t}_REJECT nf_conntrack_netlink \
+             xt_{comment,socket,TCPMSS,bpf,quota,limit,multiport,u32,state,NFLOG,connmark,mark,owner,conntrack}; do
+        [ -d "/sys/module/$m" ] || want+=("$m")
+    done
+    [ ${#want[@]} = 0 ] && return
+    echo "droidbox: loading kernel modules (needs root)"
+    # Each may be missing or built in, which only matters for binder.
+    sudo sh -c 'for m; do modprobe -q "$m" || true; done' sh "${want[@]}"
+    grep -qw binder /proc/filesystems ||
+        die "this kernel has no binder; on Ubuntu install linux-modules-extra-$(uname -r)"
+}
+
+# ours NAME: prints the process id of a service that we started and that still runs
+ours() {
+    local pid; pid=$(cat "$RUN/$1.pid" 2>/dev/null) || return 1
+    case $(readlink "/proc/$pid/exe" 2>/dev/null) in "$HERE"/bin/*) echo "$pid" ;; *) return 1 ;; esac
+}
+end() {
+    local name=${1:?} pid
+    if pid=$(ours "$name"); then
+        kill "$pid" 2>/dev/null || true
+        for _ in $(seq 20); do [ -d "/proc/$pid" ] || break; sleep 0.1; done
+    fi
+    rm -f "${RUN:?}/${name:?}.pid"
+}
+service() {
+    local name=$1; shift
+    setsid "$@" > "$RUN/$name.log" 2>&1 < /dev/null &
+    echo $! > "$RUN/$name.pid"
+}
+
+host_gpu() {
+    rm -f "${RUN:?}/gpu.sock" "${RUN:?}/venus.sock"
+    # Apps run under their own user ids, so the sockets must be open to all of them.
+    ( umask 0
+      service gpu "$HERE/bin/droidbox-gpu" "$RUN"
+      export LD_LIBRARY_PATH=$HERE/lib/x86_64-linux-gnu VKR_DEBUG=host_ptr
+      export RENDER_SERVER_EXEC_PATH=$HERE/libexec/virgl_render_server
+      service venus "$HERE/bin/virgl_test_server" --venus --multi-clients --no-fork --no-virgl \
+          --socket-path "$RUN/venus.sock" )
+    for _ in $(seq 50); do
+        [ -S "$RUN/gpu.sock" ] && [ -S "$RUN/venus.sock" ] && return 0
+        ours gpu >/dev/null || break
+        sleep 0.1
+    done
+    end venus; end gpu; return 1
+}
+
+stop() {
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    local s; for s in $SERVICES; do end "$s"; done
+}
+
+start() {
+    command -v docker >/dev/null || die "Docker is needed (Ubuntu: sudo apt install docker.io)"
+    docker image inspect "$IMAGE" >/dev/null 2>&1 || load_image
+    modules
+    mkdir -p "$RUN" "$DATA"
+    stop
+    case $GPU in
+    auto) if host_gpu; then GPU=host; else GPU=guest; echo "droidbox: no usable GPU, drawing on the CPU"; fi ;;
+    host) host_gpu || die "the GPU services did not start, see $RUN/gpu.log and $RUN/venus.log" ;;
+    guest) ;;
+    *) die "GPU must be auto, host or guest" ;;
+    esac
+    service audio "$HERE/bin/droidbox-audio" "$RUN"
+    service camera "$HERE/bin/droidbox-camera" "$RUN"
+    service window "$HERE/bin/droidbox-window" "$RUN"
+    sleep 0.5
+    ours window >/dev/null || { cat "$RUN/window.log" >&2; stop; die "the window did not open"; }
+    docker run -itd --privileged --name "$NAME" -v "$DATA:/data" -v "$RUN:/dev/droidbox" \
+        -p "127.0.0.1:$ADB_PORT:5555" "$IMAGE" \
+        "androidboot.redroid_width=$WIDTH" "androidboot.redroid_height=$HEIGHT" "androidboot.redroid_dpi=$DPI" \
+        "androidboot.redroid_gpu_mode=$GPU" androidboot.use_memfd=1 >/dev/null || { stop; die "the container did not start"; }
+    local t0=$SECONDS
+    while [ $((SECONDS - t0)) -lt 120 ]; do
+        [ "$(docker exec "$NAME" getprop sys.boot_completed 2>/dev/null)" = 1 ] && {
+            echo "booted in $((SECONDS - t0)) s, adb at 127.0.0.1:$ADB_PORT"; return 0; }
+        ours window >/dev/null || { stop; exit 0; }
+        sleep 0.5
+    done
+    die "Android did not finish starting; see: droidbox logs"
+}
+
+load_image() {
+    [ -f "$HERE/android.tar.zst" ] || die "image $IMAGE is missing"
+    echo "droidbox: unpacking Android (first start only)"
+    zstd -dc "$HERE/android.tar.zst" | docker load -q
+    docker image inspect "$IMAGE" >/dev/null 2>&1 || die "image $IMAGE is missing"
+}
+
+case ${1:-run} in
+run)
+    trap 'trap - EXIT; stop' EXIT; trap 'exit 130' INT TERM HUP
+    start
+    while ours window >/dev/null && running; do sleep 1; done ;;
+start) start ;;
+stop) stop ;;
+status) if running; then echo running; else echo stopped; exit 1; fi ;;
+shell) shift; t=-i; [ -t 0 ] && t=-it; docker exec $t "$NAME" /system/bin/sh ${1:+-c "$*"} ;;
+logs) docker exec "$NAME" logcat ;;
+-h|--help|help) usage ;;
+*) usage >&2; exit 2 ;;
+esac

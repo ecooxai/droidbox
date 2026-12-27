@@ -1,0 +1,24 @@
+# Left out of the release image: demos, developer tools, and services for hardware or backups that are not there.
+system/app/BasicDreams
+system/app/BluetoothMidiService
+system/app/EasterEgg
+system/app/SecureElement
+system/app/SimAppDialog
+system/app/Traceur
+system/app/WallpaperBackup
+system/priv-app/BackupRestoreConfirmation
+system/priv-app/DeviceAsWebcam
+system/priv-app/DeviceDiagnostics
+system/priv-app/DynamicSystemInstallationService
+system/priv-app/LiveWallpapersPicker
+system/priv-app/LocalTransport
+system/priv-app/SharedStorageBackup
+system/product/app/Browser2
+system/product/app/PhotoTable
+system/product/app/QuickSearchBox
+system/product/overlay/DisplayCutoutEmulationCorner
+system/product/overlay/DisplayCutoutEmulationDouble
+system/product/overlay/DisplayCutoutEmulationHole
+system/product/overlay/DisplayCutoutEmulationTall
+system/product/overlay/DisplayCutoutEmulationWaterfall
+system/system_ext/app/WAPPushManager

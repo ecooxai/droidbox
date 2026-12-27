@@ -355,6 +355,10 @@ int main(int argc, char **argv) {
             SDL_GetMouseState(&mx, &my);
             send_input((struct dbx_input){.type = DBX_SCROLL, .x = GX(mx), .y = GY(my),
                                           .a = (int)(e.wheel.preciseX * 120), .b = (int)(e.wheel.preciseY * 120)});
+        } else if ((e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) && e.key.keysym.scancode == SDL_SCANCODE_F11) {
+            if (e.type == SDL_KEYDOWN && !e.key.repeat)
+                SDL_SetWindowFullscreen(window, SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP
+                                                    ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
         } else if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
             int key = android_key(e.key.keysym.scancode);
             if (key)
