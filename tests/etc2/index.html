@@ -1,0 +1,30 @@
+<body style="font:20px monospace"><pre id=o>running</pre><script>
+const F=['etc2-rgb8unorm','etc2-rgb8unorm-srgb','etc2-rgb8a1unorm','etc2-rgb8a1unorm-srgb','etc2-rgba8unorm','etc2-rgba8unorm-srgb','eac-r11unorm','eac-r11snorm','eac-rg11unorm','eac-rg11snorm'],BS=[8,8,8,8,16,16,8,8,16,16];
+const S=x=>Math.round(255*(x<=.0031308?12.92*x:1.055*Math.pow(x,1/2.4)-.055));
+const L=s=>{o.textContent+='\n'+s;console.log('ETC '+s)};
+(async()=>{try{
+const a=await navigator.gpu.requestAdapter();L('feature '+a.features.has('texture-compression-etc2'));
+const d=await a.requestDevice({requiredFeatures:['texture-compression-etc2']});d.onuncapturederror=e=>L('ERR '+e.error.message);
+const data=new Uint8Array(await(await fetch('data.bin')).arrayBuffer()),ref=new Float32Array(await(await fetch('ref.bin')).arrayBuffer());
+const mod=d.createShaderModule({code:`@group(0)@binding(0) var t:texture_2d<f32>;@group(0)@binding(1) var<storage,read_write> b:array<vec4f>;
+@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) g:vec3u){let s=textureDimensions(t);b[g.y*s.x+g.x]=textureLoad(t,g.xy,0);}`});
+const p=d.createComputePipeline({layout:'auto',compute:{module:mod,entryPoint:'main'}});
+let dp=0,rp=0;
+for(let i=0;i<10;i++){let bad=0,max=0,first='',n=0;
+ const T=[d.createTexture({size:[256,256],format:F[i],usage:6}),d.createTexture({size:[60,44,2],mipLevelCount:3,format:F[i],usage:6})];
+ for(const[ti,lv,w,h,la]of[[0,0,256,256,1],[1,0,60,44,2],[1,1,30,22,2],[1,2,15,11,2]])for(let l=0;l<la;l++){
+  const bw=Math.ceil(w/4),bh=Math.ceil(h/4),sz=bw*bh*BS[i];
+  // half through a buffer with padded rows, half through writeTexture
+  const src=data.subarray(dp,dp+sz);dp+=sz;
+  if(l==0){const bpr=Math.ceil(bw*BS[i]/256)*256+256,off=BS[i]*3;const buf=d.createBuffer({size:off+bpr*bh,usage:4,mappedAtCreation:true});const m=new Uint8Array(buf.getMappedRange());for(let y=0;y<bh;y++)m.set(src.subarray(y*bw*BS[i],(y+1)*bw*BS[i]),off+y*bpr);buf.unmap();
+   const e=d.createCommandEncoder();e.copyBufferToTexture({buffer:buf,offset:off,bytesPerRow:bpr},{texture:T[ti],mipLevel:lv,origin:[0,0,l]},[bw*4,bh*4]);d.queue.submit([e.finish()]);}
+  else d.queue.writeTexture({texture:T[ti],mipLevel:lv,origin:[0,0,l]},src,{bytesPerRow:bw*BS[i]},[bw*4,bh*4]);
+  const out=d.createBuffer({size:w*h*16,usage:128|4}),rb=d.createBuffer({size:w*h*16,usage:1|8});
+  const g=d.createBindGroup({layout:p.getBindGroupLayout(0),entries:[{binding:0,resource:T[ti].createView({dimension:'2d',baseMipLevel:lv,mipLevelCount:1,baseArrayLayer:l,arrayLayerCount:1})},{binding:1,resource:{buffer:out}}]});
+  const e=d.createCommandEncoder(),c=e.beginComputePass();c.setPipeline(p);c.setBindGroup(0,g);c.dispatchWorkgroups(w,h);c.end();e.copyBufferToBuffer(out,0,rb,0,w*h*16);d.queue.submit([e.finish()]);
+  await rb.mapAsync(1);const f=new Float32Array(rb.getMappedRange());
+  for(let k=0;k<w*h;k++){n++;let e=0;for(let c=0;c<4;c++){const g=f[k*4+c],r=ref[rp+k*4+c];e=Math.max(e,F[i].endsWith("srgb")&&c<3?Math.abs(S(g)-S(r)):Math.abs(g-r))};if(e>max)max=e;if(!(e<1e-3)){bad++;if(!first)first=` lv${lv} l${l} (${k%w},${k/w|0}) got ${[...f.subarray(k*4,k*4+4)].map(x=>x.toFixed(4))} want ${[...ref.subarray(rp+k*4,rp+k*4+4)].map(x=>x.toFixed(4))}`;}}
+  rp+=w*h*4;rb.unmap();}
+ L(`${F[i]}: ${bad}/${n} bad, max err ${max.toExponential(2)}${first}`);}
+L('done '+dp+'/'+data.length+' '+rp+'/'+ref.length);}catch(e){L('EXC '+e)}})();
+</script>
