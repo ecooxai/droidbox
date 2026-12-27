@@ -23,7 +23,7 @@ Times are UTC, 2026-12-27, taken from command output (approximate where marked ~
 | 19:25 | **Camera works**: Camera app preview, photo (3840x2160 JPEG with Exif) and video (1080p H.264 at 30 fps with AAC sound), and `getUserMedia` in Chromium (1280x720, 27.7 fps in a 5 s test). Own camera provider in the guest, V4L2 service on the host; tested on a virtual camera (`vivid`), colour bars within 6 of 255 of the source in the last photo, video and preview. The video track starts about 1 s before its sound on the virtual mic. |
 | 19:36 | **Chromium runs with its default drawing engine (Skia Graphite)**, no longer needing a flag to turn it off. It needs ETC2 textures, which NVIDIA desktop GPUs lack, so the guest driver now decodes them on the GPU while copying. All 10 ETC2/EAC formats match Mesa's CPU decoder on random blocks (72,466 pixels per format, `tests/etc2`). |
 | 19:46 | **Launcher and release image**: `droidbox` starts everything, loads the kernel modules, and stops everything when the window closes. The release image has Firefox Nightly and Material Files, leaves out 23 parts that have no use here (`image/remove.txt`) and is packed with the host programs in one folder of 944 MB. First start with empty data: 10 s. |
-| ~20:00 | **Builds from nothing with one command** (`scripts/build_all.sh`): sources at fixed versions, all parts, release folder. Checked in an empty directory; the first try failed on the order of the steps. |
+| 19:52 | **Builds from nothing with one command** (`scripts/build_all.sh`): sources at fixed versions, all parts, release folder. Checked in an empty directory; the first try failed on the order of the steps. |
 
 ## CPU and memory
 
