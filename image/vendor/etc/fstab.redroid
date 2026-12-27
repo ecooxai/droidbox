@@ -1,0 +1,2 @@
+# Nothing is mounted from here: /data is a folder of the host. vold looks up the size of the storage through this.
+/dev/block/droidbox-data /data auto defaults defaults

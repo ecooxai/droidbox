@@ -8,6 +8,7 @@ import android.view.InputEvent;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Method;
 
@@ -20,6 +21,7 @@ public final class Main {
     private static final int AXIS_VSCROLL = 9, AXIS_HSCROLL = 10;
     private static final int VIRTUAL_KEYBOARD = -1;
 
+    private static volatile DataOutputStream current; // the connection to the window
     private static Object inputManager;
     private static Method inject;
     private static long touchDown;
@@ -36,6 +38,7 @@ public final class Main {
             try (LocalSocket s = new LocalSocket()) {
                 s.connect(new LocalSocketAddress(SOCKET, LocalSocketAddress.Namespace.FILESYSTEM));
                 System.out.println("connected to the window");
+                watchRotation(new DataOutputStream(s.getOutputStream()));
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 while (true) handle(in.readInt(), in.readInt(), in.readInt(), in.readInt(), in.readInt(),
                         in.readInt(), in.readInt());
@@ -44,6 +47,34 @@ public final class Main {
             }
             SystemClock.sleep(500);
         }
+    }
+
+    /** Tells the window how the screen is turned, until the connection ends. */
+    private static void watchRotation(final DataOutputStream out) {
+        current = out;
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    Class<?> c = Class.forName("android.hardware.display.DisplayManagerGlobal");
+                    Object displays = c.getMethod("getInstance").invoke(null);
+                    Method info = c.getMethod("getDisplayInfo", int.class);
+                    for (int told = -1; ; SystemClock.sleep(200)) {
+                        Object i = info.invoke(displays, 0);
+                        int now = i == null ? 0 : i.getClass().getField("rotation").getInt(i);
+                        if (out != current) return;
+                        if (now == told) continue;
+                        out.writeInt(told = now);
+                        out.flush();
+                    }
+                } catch (IOException e) {
+                    // The window is gone.
+                } catch (ReflectiveOperationException e) {
+                    System.err.println("no rotation: " + e);
+                }
+            }
+        });
+        t.setDaemon(true);
+        t.start();
     }
 
     private static void handle(int type, int action, int code, int x, int y, int a, int b) {

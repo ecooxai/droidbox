@@ -24,6 +24,8 @@ Times are UTC, 2026-12-27, taken from command output (approximate where marked ~
 | 19:36 | **Chromium runs with its default drawing engine (Skia Graphite)**, no longer needing a flag to turn it off. It needs ETC2 textures, which NVIDIA desktop GPUs lack, so the guest driver now decodes them on the GPU while copying. All 10 ETC2/EAC formats match Mesa's CPU decoder on random blocks (72,466 pixels per format, `tests/etc2`). |
 | 19:46 | **Launcher and release image**: `droidbox` starts everything, loads the kernel modules, and stops everything when the window closes. The release image has Firefox Nightly and Material Files, leaves out 23 parts that have no use here (`image/remove.txt`) and is packed with the host programs in one folder of 944 MB. First start with empty data: 10 s. |
 | 19:52 | **Builds from nothing with one command** (`scripts/build_all.sh`): sources at fixed versions, all parts, release folder. Checked in an empty directory; the first try failed on the order of the steps. |
+| 20:14 | **Release test round** by a Sonnet subagent. Good: Firefox (sites, sound, camera, mic, WebGL2 at 60 fps), Material Files, Camera, keyboard, installing apps, restart. Three defects: Gallery saw no storage, Settings > Storage crashed, rotated screens lay sideways. |
+| 20:53 | **All three fixed**, and checked: Gallery shows the photo, the Storage page opens, and in all four rotations a tap opens the right item while the window takes the new shape. Also fixed: battery shown as 0 % and unplugged, console warning, IPv6 firewall rules (`xt_policy`), log flood, leftover sockets. |
 
 ## CPU and memory
 
@@ -35,6 +37,9 @@ Times are UTC, 2026-12-27, taken from command output (approximate where marked ~
 | Settings, scrolling | 45.7% / 481 | 11.4% / 354 | 1.2% / 38 | 24.4% / 66 | 60.0 |
 | Chromium, WebGPU game, old drawing engine | 104.2% / 1482 | 26.7% / 766 | 3.7% / 37 | 26.5% / 66 | 60.0 |
 | Chromium, WebGPU game, Graphite | 107.7% / 1024 | 39.9% / 553 | 6.3% / 37 | 28.5% / 66 | 60.0 |
+| Firefox, page still | 8.7% / 946 | - | - | - | - |
+| Firefox, scrolling | 64% / 1150 | - | - | - | - |
+| Firefox, WebGL2 | 58% / 1079 | - | - | - | 60 |
 
 The game used 39% of the GPU and 632 MiB of its memory with the old engine, 36% and 471 MiB with Graphite. The Graphite run had a single tab and measured the title scene; the memory figures of the two runs may not be comparable.
 
@@ -52,6 +57,9 @@ Taken from display `:100`, stored in `agent/recimage/`.
 | ![](recimage/06-camera-app.png) | Camera app, live preview of the virtual camera |
 | ![](recimage/07-chromium-camera.png) | The same camera in Chromium through `getUserMedia` |
 | ![](recimage/08-chromium-graphite.png) | The game with Skia Graphite on |
+| ![](recimage/09-firefox.png) | Firefox Nightly in the release image |
+| ![](recimage/10-gallery.png) | Gallery with a photo and a video of the virtual camera |
+| ![](recimage/11-portrait.png) | Portrait: the window turns with Android |
 
 ## Decisions and limits
 
@@ -67,3 +75,7 @@ Taken from display `:100`, stored in `agent/recimage/`.
 - Release apps: Firefox Nightly 164.0a1 of 2026-12-27 from Mozilla's archive and Material Files 1.7.5 from F-Droid, fixed by checksum in `scripts/fetch_apps.sh`.
 - The container is privileged: Android's init mounts file systems and sets up cgroups, networking and binder itself. This is a compatibility layer, not a security boundary.
 - The user limited this session to Linux as host; the Android phone version comes later.
+- `/data` is a folder on the host's file system. vold expects project ids and a disk behind it, so a small library preloaded into vold (`guest/vold`) accepts the former and reports the file system's size for the latter. Space used per app is therefore counted by walking folders, and "used" in Settings includes the host's own files on that file system.
+- Android turns itself off when it sees a present battery at 0 %. At boot it is told 100 % and plugged in; the level has to be set first (an early version had it last, and Android shut down after each boot). The host's real battery is not passed on.
+- SurfaceFlinger's `Scheduler` log tag is off: it logged "Invalid present fence" at every frame. The guest has no fences; frames are finished when shown.
+- Known limits: recorded video's sound starts 0.43 s late and ends about 0.7 s early; Firefox itself blocks WebGPU on Android; apps for ARM only do not run; with `GPU=guest` animation takes about 5 cores for 40 fps.

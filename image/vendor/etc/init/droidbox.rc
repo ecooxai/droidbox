@@ -13,3 +13,26 @@ service droidbox-camera /vendor/bin/droidbox-camera
     class hal
     user cameraserver
     group camera
+
+# A shell on the container's console is not used, and Android warns the user about it.
+on property:init.svc.console=running
+    stop console
+
+# The made-up disk of fstab.redroid
+on early-init
+    write /dev/block/droidbox-data 0
+
+# Without a battery Android would be an unplugged phone at 0 %. The level goes first: Android shuts down at 0.
+service droidbox-power /system/bin/sh -c "cmd battery set -f level 100; cmd battery set -f ac 1; cmd battery set -f status 5; cmd battery set -f present 1"
+    class late_start
+    user root
+    group root
+    oneshot
+    disabled
+
+on property:sys.boot_completed=1
+    start droidbox-power
+
+# SurfaceFlinger complains at every frame that it gets no fence, which is right: frames are finished when shown.
+on early-init
+    setprop log.tag.Scheduler S

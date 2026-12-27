@@ -21,12 +21,13 @@ struct dbx_frame_done {
     uint32_t sequence;
 };
 
-/* Host to the input agent (SOCK_STREAM), big-endian as Java reads it. */
+/* On the input socket (SOCK_STREAM), big-endian as Java reads it. The agent sends one int32_t whenever the screen's
+ * rotation changes and when it connects: 0 to 3 quarter turns (Surface.ROTATION_*). The host sends: */
 enum dbx_input_type { DBX_TOUCH = 1, DBX_KEY = 2, DBX_SCROLL = 3 };
 struct dbx_input {
     int32_t type;
     int32_t action; /* MotionEvent or KeyEvent action */
     int32_t code;   /* pointer id, or key code */
-    int32_t x, y;   /* pixels of the guest; for scrolling also where the pointer is; key: x is Linux's key number */
+    int32_t x, y;   /* pixels of the screen as rotated; for scrolling also where the pointer is; key: x is Linux's key number */
     int32_t a, b;   /* key: meta state, repeat count; scroll: horizontal, vertical in 1/120 steps */
 };

@@ -43,7 +43,7 @@ modules() {
     local want=() m
     grep -qw binder /proc/filesystems || want+=(binder_linux)
     for m in ip{,6}table_{filter,nat,mangle,raw} {ipt,ip6t}_REJECT nf_conntrack_netlink \
-             xt_{comment,socket,TCPMSS,bpf,quota,limit,multiport,u32,state,NFLOG,connmark,mark,owner,conntrack}; do
+             xt_{comment,socket,TCPMSS,bpf,quota,limit,multiport,u32,state,NFLOG,connmark,mark,owner,conntrack,policy}; do
         [ -d "/sys/module/$m" ] || want+=("$m")
     done
     [ ${#want[@]} = 0 ] && return
@@ -93,6 +93,7 @@ host_gpu() {
 stop() {
     docker rm -f "$NAME" >/dev/null 2>&1 || true
     local s; for s in $SERVICES; do end "$s"; done
+    rm -f "${RUN:?}"/{gpu,venus,audio,camera,display,input}.sock
 }
 
 start() {

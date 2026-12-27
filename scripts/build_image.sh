@@ -9,6 +9,12 @@ cp -r "$OUT/vendor/." "$CTX/vendor/"
 [ -d "$OUT/patched/system" ] || sudo python3 -I "$DBX_REPO/scripts/patch_memfd.py" "$DBX_WORK/rootfs" "$OUT/patched"
 cp -r "$OUT/patched/vendor/." "$CTX/vendor/"
 cp -r "$OUT/patched/system" "$CTX/system"
+# vold with its helper (guest/vold)
+mkdir -p "$CTX/system/etc/init" "$CTX/system/lib64"
+mv "$CTX/vendor/lib64/libdroidbox_vold.so" "$CTX/system/lib64/"
+sed '/^service vold /,/^    class core/ s|^    class core|&\n    setenv LD_PRELOAD libdroidbox_vold.so|' \
+    "$DBX_WORK/rootfs/system/etc/init/vold.rc" > "$CTX/system/etc/init/vold.rc"
+grep -q LD_PRELOAD "$CTX/system/etc/init/vold.rc"
 python3 -I "$DBX_REPO/scripts/media_profiles.py" "$CTX/vendor/etc"
 find "$CTX/vendor" "$CTX/system" -type d -exec chmod 755 {} +
 find "$CTX/vendor" "$CTX/system" -type f -exec chmod 644 {} +

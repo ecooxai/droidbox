@@ -33,7 +33,8 @@ static struct {
     int width, height, stride, fresh;
 } g_frame = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
-static Uint32 g_event;
+static Uint32 g_event; /* a frame has arrived, or the rotation has changed */
+static _Atomic int g_rotation; /* quarter turns, as Android's Surface.ROTATION_* */
 static int g_input_listen;
 static int g_input = -1;
 static pthread_mutex_t g_input_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -147,6 +148,17 @@ static void *display_thread(void *arg) {
 
 /* --- input --------------------------------------------------------------------------------- */
 
+static void *rotation_thread(void *arg) {
+    int s = (int)(intptr_t)arg;
+    int32_t v;
+    while (TEMP_FAILURE_RETRY(recv(s, &v, sizeof(v), MSG_WAITALL)) == (ssize_t)sizeof(v)) {
+        g_rotation = (int)(ntohl((uint32_t)v) & 3);
+        SDL_PushEvent(&(SDL_Event){.type = g_event});
+    }
+    close(s);
+    return NULL;
+}
+
 static void *input_thread(void *arg) {
     (void)arg;
     for (;;) {
@@ -156,6 +168,10 @@ static void *input_thread(void *arg) {
         if (g_input >= 0) close(g_input);
         g_input = s;
         pthread_mutex_unlock(&g_input_lock);
+        pthread_t t;
+        int listening = dup(s); /* its thread ends when the guest closes the connection */
+        if (listening >= 0 && pthread_create(&t, NULL, rotation_thread, (void *)(intptr_t)listening) == 0) pthread_detach(t);
+        else if (listening >= 0) close(listening);
         fprintf(stderr, "droidbox: input is connected\n");
     }
     return NULL;
@@ -252,6 +268,25 @@ static void press(int key) {
 
 /* --- the window ---------------------------------------------------------------------------- */
 
+/* The window takes the shape of a turned screen, unless the user has it full screen or maximised. */
+static void turn_window(SDL_Window *w) {
+    if (SDL_GetWindowFlags(w) & (SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MAXIMIZED)) return;
+    static int before_w, before_h, made_w, made_h; /* the size before the last turn, and the one it was given */
+    int ww, wh;
+    SDL_Rect usable = {0, 0, 1280, 720};
+    SDL_GetWindowSize(w, &ww, &wh);
+    SDL_GetDisplayUsableBounds(SDL_max(SDL_GetWindowDisplayIndex(w), 0), &usable);
+    double s = SDL_min(1.0, SDL_min(usable.w * 0.9 / wh, usable.h * 0.9 / ww));
+    int w2 = (int)(wh * s), h2 = (int)(ww * s);
+    if (ww == made_w && wh == made_h) w2 = before_w, h2 = before_h; /* not resized since: as it was */
+    before_w = ww;
+    before_h = wh;
+    made_w = w2;
+    made_h = h2;
+    SDL_SetWindowSize(w, w2, h2);
+    SDL_SetWindowPosition(w, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+}
+
 /* Where the picture is in the window: as large as fits, in its own proportions. */
 static SDL_Rect picture(SDL_Window *w, int gw, int gh) {
     int ww, wh;
@@ -310,27 +345,31 @@ int main(int argc, char **argv) {
     pthread_create(&t, NULL, input_thread, NULL);
 
     SDL_Texture *texture = NULL;
-    int gw = 0, gh = 0, touching = 0, frames = 0;
+    int fw = 0, fh = 0, rotation = 0, touching = 0, frames = 0;
     Uint32 counted = SDL_GetTicks();
     for (SDL_Event e; SDL_WaitEvent(&e);) {
         int redraw = 0;
+        int side = rotation & 1, gw = side ? fh : fw, gh = side ? fw : fh; /* the screen as Android sees it */
         SDL_Rect p = picture(window, gw, gh);
 #define GX(v) SDL_clamp(((v) - p.x) * gw / p.w, 0, SDL_max(gw - 1, 0))
 #define GY(v) SDL_clamp(((v) - p.y) * gh / p.h, 0, SDL_max(gh - 1, 0))
         if (e.type == SDL_QUIT) break;
         if (e.type == g_event) {
             pthread_mutex_lock(&g_frame.lock);
-            if (gw != g_frame.width || gh != g_frame.height) {
+            if (fw != g_frame.width || fh != g_frame.height) {
                 if (texture) SDL_DestroyTexture(texture);
-                gw = g_frame.width;
-                gh = g_frame.height;
-                texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, gw, gh);
+                fw = g_frame.width;
+                fh = g_frame.height;
+                texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, fw, fh);
                 if (texture) SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE);
             }
-            if (texture) SDL_UpdateTexture(texture, NULL, g_frame.pixels, g_frame.stride);
+            if (texture && g_frame.fresh) SDL_UpdateTexture(texture, NULL, g_frame.pixels, g_frame.stride);
+            frames += g_frame.fresh;
             g_frame.fresh = 0;
             pthread_mutex_unlock(&g_frame.lock);
-            frames++;
+            int turned = g_rotation;
+            if ((turned ^ rotation) & 1) turn_window(window);
+            rotation = turned;
             redraw = 1;
         } else if (e.type == SDL_WINDOWEVENT) {
             redraw = 1;
@@ -367,10 +406,16 @@ int main(int argc, char **argv) {
                                               .a = android_meta(e.key.keysym.mod), .b = e.key.repeat});
         }
         if (redraw) {
-            p = picture(window, gw, gh);
+            side = rotation & 1;
+            p = picture(window, side ? fh : fw, side ? fw : fh);
             SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
             SDL_RenderClear(renderer);
-            if (texture) SDL_RenderCopy(renderer, texture, NULL, &p);
+            if (texture && !rotation) SDL_RenderCopy(renderer, texture, NULL, &p);
+            if (texture && rotation) {
+                /* Android turns the drawing clockwise on the panel; this turns it back, around the middle. */
+                SDL_Rect r = side ? (SDL_Rect){p.x + (p.w - p.h) / 2, p.y + (p.h - p.w) / 2, p.h, p.w} : p;
+                SDL_RenderCopyEx(renderer, texture, NULL, &r, rotation * -90.0, NULL, SDL_FLIP_NONE);
+            }
             SDL_RenderPresent(renderer);
         }
         Uint32 now = SDL_GetTicks();
