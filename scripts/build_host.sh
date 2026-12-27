@@ -11,3 +11,6 @@ echo "built $DBX_WORK/host/bin/droidbox-gpu"
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -I"$DBX_REPO/guest/include" "$DBX_REPO/host/droidbox-audio.c" \
     $(pkg-config --cflags --libs libpulse-simple) -lpthread -o "$DBX_WORK/host/bin/droidbox-audio"
 echo "built $DBX_WORK/host/bin/droidbox-audio"
+cc -std=gnu11 -O3 -Wall -Wextra -Werror -I"$DBX_REPO/guest/include" "$DBX_REPO/host/droidbox-camera.c" \
+    -lyuv -lturbojpeg -lpthread -lm -o "$DBX_WORK/host/bin/droidbox-camera"
+echo "built $DBX_WORK/host/bin/droidbox-camera"

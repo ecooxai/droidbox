@@ -20,6 +20,7 @@ Times are UTC, 2026-12-27, taken from command output (approximate where marked ~
 | 18:46 | CPU check found the window at 87% of a core: display `:100` only has emulated OpenGL (llvmpipe). It now copies the picture directly there: 24%. |
 | 18:55 | **Chromium plays the WebGPU game (Spawn, Comet Night 7) at 60 fps**, WebGPU on Vulkan on the Tesla T4. A compute test returned 1M correct values. Mouse, wheel and keyboard work; games ignored keys until the agent also sent the physical key number. |
 | 19:02 | **Sound and microphone work** through the host's PulseAudio (own audio module and host service). A 1 kHz tone from Chromium and a 440 Hz tone into its microphone both arrive without a single gap (`tests/audio.sh`, virtual devices). Output latency reported to Chromium: 69 to 80 ms. |
+| 19:25 | **Camera works**: Camera app preview, photo (3840x2160 JPEG with Exif) and video (1080p H.264 at 30 fps with AAC sound), and `getUserMedia` in Chromium (1280x720, 27.7 fps in a 5 s test). Own camera provider in the guest, V4L2 service on the host; tested on a virtual camera (`vivid`), colour bars within 6 of 255 of the source in the last photo, video and preview. The video track starts about 1 s before its sound on the virtual mic. |
 
 ## CPU and memory
 
@@ -44,6 +45,8 @@ Taken from display `:100`, stored in `agent/recimage/`.
 | ![](recimage/03-about-android16.png) | Settings, about page |
 | ![](recimage/04-gpu-settings.png) | Settings drawn by the GPU at 60 fps |
 | ![](recimage/05-webgpu-game.png) | WebGPU game in Chromium, 60 fps |
+| ![](recimage/06-camera-app.png) | Camera app, live preview of the virtual camera |
+| ![](recimage/07-chromium-camera.png) | The same camera in Chromium through `getUserMedia` |
 
 ## Decisions and limits
 
@@ -53,4 +56,6 @@ Taken from display `:100`, stored in `agent/recimage/`.
 - Android SDK/NDK is not installed: the install step, which accepted the SDK licences, was refused. Building with open-source parts (clang, lld, AOSP headers) instead.
 - Apps (user decision): tests use Chromium. The released image has only Firefox Nightly and an open-source file manager. Camera, mic and sound are tested on virtual devices.
 - Chromium test (user request): unsafe WebGPU on, Vulkan backend, game https://www.spawn.co/@ecoo/comet-night-7, with CPU and memory measured.
+- NVIDIA driver bug found (580.196.07): a shader does not compile ("NVVM compilation failed") if it samples a YUV image and the result is marked `RelaxedPrecision`, which ANGLE always does. Our virglrenderer drops that mark on NVIDIA; without it the camera preview crashed.
+- Camera CPU use: the host service took 14 to 19% of one core, the guest's video encoder 59% while recording 1080p. The camera's largest photo size sets its mode, so a camera that is slow at that size also previews slowly (virtual one: 15 fps at 4K).
 - Open: Chromium's newer drawing engine (Skia Graphite) needs ETC2 textures, which NVIDIA desktop GPUs lack, and stops without them. Tests run with `--disable-features=SkiaGraphite` until the guest driver emulates ETC2.

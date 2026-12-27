@@ -36,6 +36,90 @@ index 162255e..f6adf49 100644
        };
        vkr_pnext_set_next(prev_of_res_info, &local_info->fd);
        return true;
+diff --git a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
+index 76709b9..0afec68 100644
+--- a/src/venus/vkr_pipeline.c
++++ b/src/venus/vkr_pipeline.c
+@@ -5,8 +5,64 @@
+ 
+ #include "vkr_pipeline.h"
+ 
++#include "vkr_physical_device.h"
+ #include "vkr_pipeline_gen.h"
+ 
++/* droidbox: NVIDIA's compiler (seen with 580.196) fails with "NVVM compilation
++ * failed" when a texture sample is marked RelaxedPrecision and its sampler
++ * converts from YCbCr. ANGLE marks them so for Android's camera and video
++ * pictures. The mark is only a hint: drop it from the results of samples.
++ */
++static size_t
++vkr_spirv_drop_relaxed_samples(uint32_t *code, size_t count)
++{
++   enum {
++      OP_DECORATE = 71,
++      OP_SAMPLE_FIRST = 87,  /* OpImageSampleImplicitLod */
++      OP_SAMPLE_LAST = 94,   /* OpImageSampleProjDrefExplicitLod */
++      DECORATION_RELAXED = 0,
++      HEADER = 5,
++      MAX_BOUND = 1 << 22,
++   };
++
++   if (count < HEADER || code[0] != 0x07230203 || code[3] > MAX_BOUND)
++      return count;
++
++   const uint32_t bound = code[3];
++   uint8_t *sampled = NULL;
++   for (size_t i = HEADER; i < count;) {
++      const uint32_t op = code[i] & 0xffff, len = code[i] >> 16;
++      if (!len || len > count - i)
++         goto out;
++      if (op >= OP_SAMPLE_FIRST && op <= OP_SAMPLE_LAST && len > 2 && code[i + 2] < bound) {
++         if (!sampled && !(sampled = calloc(bound, 1)))
++            return count;
++         sampled[code[i + 2]] = 1;
++      }
++      i += len;
++   }
++   if (!sampled)
++      return count;
++
++   size_t out = HEADER;
++   for (size_t i = HEADER; i < count;) {
++      const uint32_t len = code[i] >> 16;
++      const bool drop = (code[i] & 0xffff) == OP_DECORATE && len == 3 &&
++                        code[i + 2] == DECORATION_RELAXED && code[i + 1] < bound &&
++                        sampled[code[i + 1]];
++      if (!drop) {
++         memmove(&code[out], &code[i], len * sizeof(*code));
++         out += len;
++      }
++      i += len;
++   }
++   count = out;
++
++out:
++   free(sampled);
++   return count;
++}
++
+ static void
+ vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
+                                   struct vn_command_vkCreateShaderModule *args)
+@@ -41,6 +97,14 @@ vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   if (dev->physical_device->properties.vendorID == 0x10de) {
++      /* both are the decoder's own copies */
++      VkShaderModuleCreateInfo *info = (VkShaderModuleCreateInfo *)args->pCreateInfo;
++      info->codeSize =
++         4 * vkr_spirv_drop_relaxed_samples((uint32_t *)info->pCode, info->codeSize / 4);
++   }
++
+    vkr_shader_module_create_and_add(dispatch->data, args);
+ }
+ 
 diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
 index 2ba5062..c537717 100644
 --- a/src/venus/vkr_renderer.c

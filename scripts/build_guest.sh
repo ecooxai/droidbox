@@ -9,7 +9,7 @@ TRIPLE=${DBX_ARCH/arm64/aarch64}-linux-android34
 mkdir -p "$OUT/stubs" "$OUT/vendor/lib64/hw"
 
 # Libraries to link against come from the root itself.
-for l in bootstrap/libc.so bootstrap/libm.so bootstrap/libdl.so liblog.so; do
+for l in bootstrap/libc.so bootstrap/libm.so bootstrap/libdl.so liblog.so libbinder_ndk.so; do
     [ -f "$OUT/stubs/${l##*/}" ] || sudo cat "$ROOTFS/system/lib64/$l" > "$OUT/stubs/${l##*/}"
 done
 
@@ -29,8 +29,29 @@ module() { # output, sources...
     "$CC" "${CFLAGS[@]}" -Wl,-soname,"${out##*/}" "$@" "${LDFLAGS[@]}" -o "$out" && echo "built ${out#"$OUT"/}"
 }
 
+# The program's start and end code is part of bionic.
+program() { # name, sources...
+    local out=$OUT/vendor/bin/$1; shift
+    mkdir -p "$OUT/vendor/bin"
+    "$CC" "${CFLAGS[@]}" "$@" -pie -nostdlib -fuse-ld=lld-15 -Wl,--allow-shlib-undefined \
+        -Wl,-z,max-page-size=16384 -Wl,--dynamic-linker=/system/bin/linker64 -L"$OUT/stubs" \
+        -lbinder_ndk -llog -lc -lm -ldl -o "$out" && echo "built ${out#"$OUT"/}"
+}
+camera() {
+    local crt=$AOSP/bionic/libc/arch-common/bionic o=$OUT/obj
+    mkdir -p "$o"
+    "$CC" "${CFLAGS[@]}" -w -I"$AOSP/bionic/libc" -I"$AOSP/bionic/libc/private" -c "$crt/crtbegin.c" -o "$o/crtbegin.o"
+    "$CC" "${CFLAGS[@]}" -w -c "$crt/crtend.S" -o "$o/crtend.o"
+    "$CC" "${CFLAGS[@]}" -w -isystem "$AOSP/system_media/camera/include" -isystem "$AOSP/system_media/private/camera/include" \
+        -c "$AOSP/system_media/camera/src/camera_metadata.c" -o "$o/camera_metadata.o"
+    program droidbox-camera -isystem "$AOSP/system_media/camera/include" \
+        -isystem "$AOSP/frameworks_native/libs/binder/ndk/include_ndk" \
+        "$o/crtbegin.o" "$DBX_REPO"/guest/camera/{camera,characteristics}.c "$o/camera_metadata.o" "$o/crtend.o"
+}
+
 pids=()
 module hw/gralloc.droidbox.so "$DBX_REPO"/guest/gralloc/{gralloc,gpu}.c & pids+=($!)
 module hw/hwcomposer.droidbox.so "$DBX_REPO"/guest/hwcomposer/hwcomposer.c & pids+=($!)
 module hw/audio.primary.droidbox.so "$DBX_REPO"/guest/audio/audio.c & pids+=($!)
+camera & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done

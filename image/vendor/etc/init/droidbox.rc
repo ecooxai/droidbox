@@ -7,3 +7,9 @@ service droidbox-agent /system/bin/app_process -Djava.class.path=/vendor/framewo
 
 on property:sys.boot_completed=1
     start droidbox-agent
+
+# The host's cameras
+service droidbox-camera /vendor/bin/droidbox-camera
+    class hal
+    user cameraserver
+    group camera

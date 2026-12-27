@@ -9,6 +9,7 @@ cp -r "$OUT/vendor/." "$CTX/vendor/"
 [ -d "$OUT/patched/system" ] || sudo python3 -I "$DBX_REPO/scripts/patch_memfd.py" "$DBX_WORK/rootfs" "$OUT/patched"
 cp -r "$OUT/patched/vendor/." "$CTX/vendor/"
 cp -r "$OUT/patched/system" "$CTX/system"
+python3 -I "$DBX_REPO/scripts/media_profiles.py" "$CTX/vendor/etc"
 find "$CTX/vendor" "$CTX/system" -type d -exec chmod 755 {} +
 find "$CTX/vendor" "$CTX/system" -type f -exec chmod 644 {} +
 chmod 755 "$CTX"/vendor/bin/*
