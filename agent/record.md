@@ -26,6 +26,7 @@ Times are UTC, 2026-12-27, taken from command output (approximate where marked ~
 | 19:52 | **Builds from nothing with one command** (`scripts/build_all.sh`): sources at fixed versions, all parts, release folder. Checked in an empty directory; the first try failed on the order of the steps. |
 | 20:14 | **Release test round** by a Sonnet subagent. Good: Firefox (sites, sound, camera, mic, WebGL2 at 60 fps), Material Files, Camera, keyboard, installing apps, restart. Three defects: Gallery saw no storage, Settings > Storage crashed, rotated screens lay sideways. |
 | 20:53 | **All three fixed**, and checked: Gallery shows the photo, the Storage page opens, and in all four rotations a tap opens the right item while the window takes the new shape. Also fixed: battery shown as 0 % and unplugged, console warning, IPv6 firewall rules (`xt_policy`), log flood, leftover sockets. |
+| 21:02 | **The build made from nothing boots**: 8 s from empty data, both apps present, Storage page opens. |
 
 ## CPU and memory
 
