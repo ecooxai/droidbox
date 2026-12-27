@@ -7,10 +7,6 @@ export PATH=$DBX_WORK/venv/bin:$PATH
 case $DBX_ARCH in x86_64) ASM=asm-x86 ;; arm64) ASM=asm-arm64 ;; esac
 CPU=${DBX_ARCH/arm64/aarch64}; TRIPLE=$CPU-linux-android34
 BIONIC=$AOSP/bionic/libc
-if [ ! -d "$SRC" ]; then
-    git clone -q --depth 1 -b mesa-26.3.3 https://gitlab.freedesktop.org/mesa/mesa.git "$SRC"
-    git -C "$SRC" apply "$DBX_REPO/patches/mesa.patch"
-fi
 [ -d "$OUT/stubs" ] || { echo "run build_guest.sh first" >&2; exit 1; }
 # What the NDK's crtbegin_so.o provides to a shared library (atexit, __dso_handle).
 clang-15 --target="$TRIPLE" -O2 -fPIC -nostdlibinc -I"$BIONIC" -isystem "$BIONIC/include" \

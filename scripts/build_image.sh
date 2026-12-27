@@ -13,9 +13,9 @@ python3 -I "$DBX_REPO/scripts/media_profiles.py" "$CTX/vendor/etc"
 find "$CTX/vendor" "$CTX/system" -type d -exec chmod 755 {} +
 find "$CTX/vendor" "$CTX/system" -type f -exec chmod 644 {} +
 chmod 755 "$CTX"/vendor/bin/*
-cat > "$CTX/Dockerfile" <<'D'
-FROM redroid/redroid:16.0.0_64only-latest
+cat > "$CTX/Dockerfile" <<D
+FROM $BASE_IMAGE
 COPY --chown=0:0 system /system
 COPY --chown=0:0 vendor /vendor
 D
-docker build -q -t droidbox:dev "$CTX"
+docker build -q -t "$DBX_IMAGE:dev" "$CTX"

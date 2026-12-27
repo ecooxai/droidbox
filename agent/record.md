@@ -22,6 +22,8 @@ Times are UTC, 2026-12-27, taken from command output (approximate where marked ~
 | 19:02 | **Sound and microphone work** through the host's PulseAudio (own audio module and host service). A 1 kHz tone from Chromium and a 440 Hz tone into its microphone both arrive without a single gap (`tests/audio.sh`, virtual devices). Output latency reported to Chromium: 69 to 80 ms. |
 | 19:25 | **Camera works**: Camera app preview, photo (3840x2160 JPEG with Exif) and video (1080p H.264 at 30 fps with AAC sound), and `getUserMedia` in Chromium (1280x720, 27.7 fps in a 5 s test). Own camera provider in the guest, V4L2 service on the host; tested on a virtual camera (`vivid`), colour bars within 6 of 255 of the source in the last photo, video and preview. The video track starts about 1 s before its sound on the virtual mic. |
 | 19:36 | **Chromium runs with its default drawing engine (Skia Graphite)**, no longer needing a flag to turn it off. It needs ETC2 textures, which NVIDIA desktop GPUs lack, so the guest driver now decodes them on the GPU while copying. All 10 ETC2/EAC formats match Mesa's CPU decoder on random blocks (72,466 pixels per format, `tests/etc2`). |
+| 19:46 | **Launcher and release image**: `droidbox` starts everything, loads the kernel modules, and stops everything when the window closes. The release image has Firefox Nightly and Material Files, leaves out 23 parts that have no use here (`image/remove.txt`) and is packed with the host programs in one folder of 944 MB. First start with empty data: 10 s. |
+| ~20:00 | **Builds from nothing with one command** (`scripts/build_all.sh`): sources at fixed versions, all parts, release folder. Checked in an empty directory; the first try failed on the order of the steps. |
 
 ## CPU and memory
 
@@ -62,3 +64,6 @@ Taken from display `:100`, stored in `agent/recimage/`.
 - NVIDIA driver bug found (580.196.07): a shader does not compile ("NVVM compilation failed") if it samples a YUV image and the result is marked `RelaxedPrecision`, which ANGLE always does. Our virglrenderer drops that mark on NVIDIA; without it the camera preview crashed.
 - Camera CPU use: the host service took 14 to 19% of one core, the guest's video encoder 59% while recording 1080p. The camera's largest photo size sets its mode, so a camera that is slow at that size also previews slowly (virtual one: 15 fps at 4K).
 - ETC2 emulation: textures are stored uncompressed (RGB formats take 8 times the memory), and reading ETC2 data back from a texture is not supported (the driver logs it).
+- Release apps: Firefox Nightly 164.0a1 of 2026-12-27 from Mozilla's archive and Material Files 1.7.5 from F-Droid, fixed by checksum in `scripts/fetch_apps.sh`.
+- The container is privileged: Android's init mounts file systems and sets up cgroups, networking and binder itself. This is a compatibility layer, not a security boundary.
+- The user limited this session to Linux as host; the Android phone version comes later.

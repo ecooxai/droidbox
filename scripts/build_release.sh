@@ -13,16 +13,16 @@ for a in FirefoxNightly MaterialFiles; do
     unzip -q -j "$CTX/app/$a/$a.apk" 'lib/x86_64/*.so' -d "$CTX/app/$a/lib/x86_64"
 done
 find "$CTX/app" -type d -exec chmod 755 {} +; find "$CTX/app" -type f -exec chmod 644 {} +
-printf 'FROM droidbox:dev\nCOPY --chown=0:0 app /system/product/app\n' > "$CTX/Dockerfile"
-docker build -q -t droidbox:release-full "$CTX" >/dev/null
+printf 'FROM %s\nCOPY --chown=0:0 app /system/product/app\n' "$DBX_IMAGE:dev" > "$CTX/Dockerfile"
+docker build -q -t "$DBX_IMAGE:release-full" "$CTX" >/dev/null
 # One flat layer, so that what is removed also takes no space.
-c=$(docker create droidbox:release-full); trap 'docker rm "$c" >/dev/null' EXIT
+c=$(docker create "$DBX_IMAGE:release-full"); trap 'docker rm "$c" >/dev/null' EXIT
 docker export "$c" | python3 -I "$DBX_REPO/scripts/tar_without.py" "$DBX_REPO/image/remove.txt" |
-    docker import -c 'ENTRYPOINT ["/init","qemu=1","androidboot.hardware=redroid"]' - droidbox:release
+    docker import -c 'ENTRYPOINT ["/init","qemu=1","androidboot.hardware=redroid"]' - "$DBX_IMAGE:release"
 if [ "${1:-}" = --package ]; then
     D=$OUT/droidbox-linux-x86_64; rm -rf "${OUT:?}/droidbox-linux-x86_64"; mkdir -p "$D"
     cp -r "$DBX_WORK/host/bin" "$DBX_WORK/host/libexec" "$DBX_WORK/host/lib" "$D/"
     install -m 755 "$DBX_REPO/host/droidbox" "$D/droidbox"
-    docker save droidbox:release | zstd -T0 -10 -q -o "$D/android.tar.zst"
+    docker save "$DBX_IMAGE:release" | zstd -T0 -10 -q -o "$D/android.tar.zst"
     du -sh "$D"
 fi
