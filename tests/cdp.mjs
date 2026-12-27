@@ -20,6 +20,7 @@ await new Promise(ok => setTimeout(ok, secs * 1000));
 if (js) {
   const r = await send("Runtime.evaluate", { expression: js, awaitPromise: true, returnByValue: true, userGesture: true });
   const v = r.exceptionDetails ? r.exceptionDetails.exception?.description : r.result?.value;
-  console.log(typeof v === "string" ? v : JSON.stringify(v, null, 1));
+  // exiting cuts off what a pipe has not taken yet
+  await new Promise(ok => process.stdout.write((typeof v === "string" ? v : JSON.stringify(v, null, 1)) + "\n", ok));
 }
 process.exit(0);

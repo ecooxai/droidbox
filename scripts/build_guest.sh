@@ -20,6 +20,7 @@ CFLAGS=(--target="$TRIPLE" -std=gnu11 -O2 -g0 -fPIC -fvisibility=hidden -Wall -W
     -isystem "$AOSP/bionic/libc/kernel/uapi/$ASM" -isystem "$AOSP/bionic/libc/kernel/uapi"
     -isystem "$AOSP/bionic/libc/kernel/android/uapi"
     -isystem "$AOSP/hardware_libhardware/include_all" -isystem "$AOSP/system_core/libcutils/include"
+    -isystem "$AOSP/system_media/audio/include"
     -isystem "$AOSP/system_core/libsystem/include" -isystem "$AOSP/system_logging/liblog/include")
 LDFLAGS=(-shared -nostdlib -fuse-ld=lld-15 -Wl,-z,defs -Wl,-z,max-page-size=16384 -L"$OUT/stubs" -llog -lc -lm -ldl)
 
@@ -31,4 +32,5 @@ module() { # output, sources...
 pids=()
 module hw/gralloc.droidbox.so "$DBX_REPO"/guest/gralloc/{gralloc,gpu}.c & pids+=($!)
 module hw/hwcomposer.droidbox.so "$DBX_REPO"/guest/hwcomposer/hwcomposer.c & pids+=($!)
+module hw/audio.primary.droidbox.so "$DBX_REPO"/guest/audio/audio.c & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done

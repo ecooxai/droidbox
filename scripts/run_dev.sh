@@ -32,6 +32,7 @@ if [ "$GPU" = host ]; then
     for _ in $(seq 50); do [ -S "$RUN/gpu.sock" ] && [ -S "$RUN/venus.sock" ] && break; sleep 0.1; done
     [ -S "$RUN/gpu.sock" ] && [ -S "$RUN/venus.sock" ] || { echo "GPU services did not start, see $RUN" >&2; exit 1; }
 fi
+start audio "$DBX_WORK/host/bin/droidbox-audio" "$RUN"
 export DROIDBOX_FPS=1
 start window "$DBX_WORK/host/bin/droidbox-window" "$RUN"
 docker run -itd --privileged --name droidbox -v "$DATA:/data" -v "$RUN:/dev/droidbox" \

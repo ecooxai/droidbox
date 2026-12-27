@@ -19,6 +19,7 @@ Times are UTC, 2026-12-27, taken from command output (approximate where marked ~
 | 18:45 | **Android boots in 6 to 9 s and Settings scrolls at a steady 60 fps on the GPU** (1.5% janky frames). |
 | 18:46 | CPU check found the window at 87% of a core: display `:100` only has emulated OpenGL (llvmpipe). It now copies the picture directly there: 24%. |
 | 18:55 | **Chromium plays the WebGPU game (Spawn, Comet Night 7) at 60 fps**, WebGPU on Vulkan on the Tesla T4. A compute test returned 1M correct values. Mouse, wheel and keyboard work; games ignored keys until the agent also sent the physical key number. |
+| 19:02 | **Sound and microphone work** through the host's PulseAudio (own audio module and host service). A 1 kHz tone from Chromium and a 440 Hz tone into its microphone both arrive without a single gap (`tests/audio.sh`, virtual devices). Output latency reported to Chromium: 69 to 80 ms. |
 
 ## CPU and memory
 
