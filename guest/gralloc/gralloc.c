@@ -1,4 +1,5 @@
-/* gralloc.droidbox: graphics buffers in memfd shared memory (gralloc 0.3 module). */
+/* gralloc.droidbox: graphics buffers in memfd shared memory, with an image in the host GPU's memory for
+ * those that the GPU uses (gralloc 0.3 module). */
 #define LOG_TAG "gralloc.droidbox"
 #define _GNU_SOURCE
 #include <android/log.h>
@@ -12,10 +13,12 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/system_properties.h>
 #include <system/graphics.h>
 #include <unistd.h>
 
 #include "droidbox_buffer.h"
+#include "gpu.h"
 
 #define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 #define ALIGN(v, a) (((v) + (a) - 1) & ~((int64_t)(a) - 1))
@@ -62,8 +65,10 @@ static int compute_layout(int w, int h, int format, int usage, struct layout *l)
     }
     if (w > MAX_DIM || h > MAX_DIM) return -EINVAL;
     if (format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED)
-        format = usage & (GRALLOC_USAGE_HW_CAMERA_MASK | GRALLOC_USAGE_HW_VIDEO_ENCODER)
-                     ? HAL_PIXEL_FORMAT_YCRCB_420_SP : HAL_PIXEL_FORMAT_RGBX_8888;
+        /* The GPU can only draw RGB, so an encoder's input that it draws is RGB too. */
+        format = usage & GRALLOC_USAGE_HW_CAMERA_MASK ||
+                         (usage & GRALLOC_USAGE_HW_VIDEO_ENCODER && !(usage & GRALLOC_USAGE_HW_RENDER))
+                     ? HAL_PIXEL_FORMAT_YV12 : HAL_PIXEL_FORMAT_RGBX_8888;
     /* The flexible format has one real layout here: planar, as the software codecs write it. */
     if (format == HAL_PIXEL_FORMAT_YCBCR_420_888) format = HAL_PIXEL_FORMAT_YV12;
     l->real_format = format;
@@ -85,31 +90,54 @@ static int compute_layout(int w, int h, int format, int usage, struct layout *l)
     return l->size > INT32_MAX ? -EINVAL : 0;
 }
 
-/* The mapping belongs to the process; a handle that came over binder carries its sender's. */
-static void *mapping(struct dbx_buffer *b) {
-    pthread_mutex_lock(&g_lock);
-    void *p;
-    if (b->owner == getpid()) {
-        p = (void *)(((uint64_t)(uint32_t)b->map_hi << 32) | (uint32_t)b->map_lo);
-    } else {
-        p = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, 0);
-        if (p == MAP_FAILED) {
-            ALOGE("mmap of %d bytes failed: %s", b->size, strerror(errno));
-            p = NULL;
-        } else {
-            b->owner = getpid();
-            b->map_lo = (int)(uint32_t)(uint64_t)p;
-            b->map_hi = (int)(uint32_t)((uint64_t)p >> 32);
-        }
+/* A buffer that only the CPU touches stays in shared memory. */
+static int wants_vram(const struct dbx_buffer *b) {
+    if (!(b->usage & (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_HW_2D |
+                      GRALLOC_USAGE_HW_COMPOSER | GRALLOC_USAGE_HW_FB)))
+        return 0;
+    switch (b->real_format) {
+    case HAL_PIXEL_FORMAT_RGBA_FP16:
+    case HAL_PIXEL_FORMAT_RGBA_8888:
+    case HAL_PIXEL_FORMAT_RGBX_8888:
+    case HAL_PIXEL_FORMAT_BGRA_8888:
+    case HAL_PIXEL_FORMAT_RGBA_1010102:
+    case HAL_PIXEL_FORMAT_RGB_565:
+    case AHB_FORMAT_R8: return 1;
+    case HAL_PIXEL_FORMAT_YV12: return !(b->width & 1) && !(b->height & 1);
+    default: return 0;
     }
-    pthread_mutex_unlock(&g_lock);
+}
+
+static int host_gpu(void) {
+    char v[PROP_VALUE_MAX];
+    return __system_property_get("ro.boot.redroid_gpu_mode", v) > 0 && !strcmp(v, "host");
+}
+
+static void *address(const struct dbx_buffer *b) {
+    return (void *)(((uint64_t)(uint32_t)b->map_hi << 32) | (uint32_t)b->map_lo);
+}
+
+/* The mapping belongs to the process; a handle that came over binder carries its sender's.
+ * Called with g_lock held. */
+static void *mapping(struct dbx_buffer *b) {
+    if (b->owner == getpid()) return address(b);
+    void *p = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, 0);
+    if (p == MAP_FAILED) {
+        ALOGE("mmap of %d bytes failed: %s", b->size, strerror(errno));
+        return NULL;
+    }
+    b->owner = getpid();
+    b->map_lo = (int)(uint32_t)(uint64_t)p;
+    b->map_hi = (int)(uint32_t)((uint64_t)p >> 32);
+    b->remote_id = b->written = 0;
     return p;
 }
 
 static void unmap(struct dbx_buffer *b) {
     pthread_mutex_lock(&g_lock);
     if (b->owner == getpid()) {
-        munmap((void *)(((uint64_t)(uint32_t)b->map_hi << 32) | (uint32_t)b->map_lo), b->size);
+        gpu_forget(b);
+        munmap(address(b), b->size);
         b->owner = 0;
     }
     pthread_mutex_unlock(&g_lock);
@@ -141,29 +169,57 @@ static int gr_unregister(const gralloc_module_t *m, buffer_handle_t h) {
     return 0;
 }
 
+/* Makes the shared memory current for the CPU. */
+static int begin(struct dbx_buffer *b, int usage, int whole, void **out) {
+    int r = 0;
+    pthread_mutex_lock(&g_lock);
+    *out = mapping(b);
+    if (!*out) {
+        r = -ENOMEM;
+    } else if (dbx_buffer_vram_size(b)) {
+        int write = usage & GRALLOC_USAGE_SW_WRITE_MASK;
+        /* What a writer leaves alone must survive, unless it replaces everything. */
+        if (usage & GRALLOC_USAGE_SW_READ_MASK || !write || !whole) r = gpu_copy(b, 0);
+        if (!r && write) b->written = 1;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return r;
+}
+
 static int gr_lock(const gralloc_module_t *m, buffer_handle_t h, int usage, int l, int t, int w,
                    int ht, void **vaddr) {
-    (void)m; (void)usage; (void)l; (void)t; (void)w; (void)ht;
+    (void)m;
     struct dbx_buffer *b = get(h);
     if (!b) return -EINVAL;
-    void *p = mapping(b);
-    if (!p) return -ENOMEM;
-    if (vaddr) *vaddr = p;
-    return 0;
+    void *p;
+    int r = begin(b, usage, l <= 0 && t <= 0 && w >= b->width && ht >= b->height, &p);
+    if (!r && vaddr) *vaddr = p;
+    return r;
 }
 
 static int gr_unlock(const gralloc_module_t *m, buffer_handle_t h) {
     (void)m;
-    return get(h) ? 0 : -EINVAL;
+    struct dbx_buffer *b = get(h);
+    if (!b) return -EINVAL;
+    int r = 0;
+    pthread_mutex_lock(&g_lock);
+    if (b->owner == getpid() && b->written) {
+        b->written = 0;
+        r = gpu_copy(b, 1);
+    }
+    pthread_mutex_unlock(&g_lock);
+    return r;
 }
 
 static int gr_lock_ycbcr(const gralloc_module_t *m, buffer_handle_t h, int usage, int l, int t,
                          int w, int ht, struct android_ycbcr *out) {
-    (void)m; (void)usage; (void)l; (void)t; (void)w; (void)ht;
+    (void)m;
     struct dbx_buffer *b = get(h);
     if (!b || !is_yuv420(b->real_format)) return -EINVAL;
-    char *p = mapping(b);
-    if (!p) return -ENOMEM;
+    void *start;
+    int r = begin(b, usage, l <= 0 && t <= 0 && w >= b->width && ht >= b->height, &start);
+    if (r) return r;
+    char *p = start;
     memset(out, 0, sizeof(*out));
     char *chroma = p + (size_t)b->byte_stride * b->height;
     out->y = p;
@@ -258,6 +314,19 @@ static int gr_alloc(alloc_device_t *d, int w, int h, int format, int usage, buff
     b->stride = l.stride;
     b->byte_stride = l.byte_stride;
     b->size = (int)l.size;
+    b->vram_fd = -1;
+    if (wants_vram(b) && host_gpu() && (r = gpu_alloc(b)) != 0) {
+        close(b->fd);
+        free(b);
+        return r;
+    }
+    if (b->vram_fd < 0) b->vram_fd = fcntl(b->fd, F_DUPFD_CLOEXEC, 0);
+    if (b->vram_fd < 0) {
+        r = -errno;
+        close(b->fd);
+        free(b);
+        return r;
+    }
     *out = &b->base;
     *stride = format == HAL_PIXEL_FORMAT_YCBCR_420_888 ? 0 : l.stride;
     return 0;
@@ -269,6 +338,7 @@ static int gr_free(alloc_device_t *d, buffer_handle_t h) {
     if (!b) return -EINVAL;
     unmap(b);
     close(b->fd);
+    close(b->vram_fd);
     free(b);
     return 0;
 }
@@ -299,7 +369,7 @@ __attribute__((visibility("default"))) gralloc_module_t HAL_MODULE_INFO_SYM = {
         .module_api_version = GRALLOC_MODULE_API_VERSION_0_3,
         .hal_api_version = 0,
         .id = GRALLOC_HARDWARE_MODULE_ID,
-        .name = "droidbox memfd gralloc",
+        .name = "droidbox gralloc",
         .author = "droidbox",
         .methods = &g_methods,
     },

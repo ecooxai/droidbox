@@ -241,6 +241,12 @@ static SDL_Rect picture(SDL_Window *w, int gw, int gh) {
     return (SDL_Rect){(ww - pw) / 2, (wh - ph) / 2, pw, ph};
 }
 
+static int software_gl(void) {
+    const unsigned char *(*get)(unsigned) = (const unsigned char *(*)(unsigned))SDL_GL_GetProcAddress("glGetString");
+    const char *name = SDL_GL_GetCurrentContext() && get ? (const char *)get(0x1F01 /* GL_RENDERER */) : NULL;
+    return name && (strstr(name, "llvmpipe") || strstr(name, "softpipe") || strstr(name, "SwiftShader"));
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s RUN_DIR\n", argv[0]);
@@ -261,6 +267,12 @@ int main(int argc, char **argv) {
     SDL_Window *window = SDL_CreateWindow("droidbox", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
                                           SDL_WINDOW_RESIZABLE);
     SDL_Renderer *renderer = window ? SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED) : NULL;
+    if (renderer && software_gl()) {
+        /* Emulated OpenGL (llvmpipe) costs most of a core for one picture; copying it does not. */
+        SDL_DestroyRenderer(renderer);
+        renderer = NULL;
+        SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");
+    }
     if (window && !renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
     if (!renderer) {
         fprintf(stderr, "droidbox: %s\n", SDL_GetError());

@@ -1,0 +1,516 @@
+diff --git a/src/virtio/vtest/vtest_protocol.h b/src/virtio/vtest/vtest_protocol.h
+index 1bd515c5d38..e54b6c3f69d 100644
+--- a/src/virtio/vtest/vtest_protocol.h
++++ b/src/virtio/vtest/vtest_protocol.h
+@@ -349,4 +349,13 @@ struct vcmd_submit_cmd2_batch {
+ #define VCMD_RESOURCE_EXPORT_FD_RES_HANDLE 0
+ /* rsp fd */
+ 
++/* droidbox: makes a resource of an opaque fd that another device exported */
++#define VCMD_RESOURCE_IMPORT_BLOB 40
++#define VCMD_RESOURCE_IMPORT_BLOB_SIZE 2
++#define VCMD_RESOURCE_IMPORT_BLOB_SIZE_LO 0
++#define VCMD_RESOURCE_IMPORT_BLOB_SIZE_HI 1
++/* req fd
++ * rsp res_id
++ */
++
+ #endif /* VTEST_PROTOCOL */
+diff --git a/src/virtio/vulkan/vn_android.c b/src/virtio/vulkan/vn_android.c
+index 3ac6738c5e6..00ccd1dde5d 100644
+--- a/src/virtio/vulkan/vn_android.c
++++ b/src/virtio/vulkan/vn_android.c
+@@ -14,37 +14,61 @@
+ #include <vndk/hardware_buffer.h>
+ 
+ #include "util/os_file.h"
+-#include "util/u_gralloc/u_gralloc.h"
+ 
+ #include "vn_buffer.h"
+ #include "vn_device.h"
+ #include "vn_device_memory.h"
+ #include "vn_image.h"
+ 
+-#define VN_MAX_PLANES 4
++#include "droidbox_buffer.h"
+ 
+-static int
+-vn_android_gralloc_get_dma_buf_fd(const native_handle_t *handle)
++/* droidbox: a buffer with an image in the host GPU's memory */
++static const struct dbx_buffer *
++vn_android_dbx_buffer(const native_handle_t *handle)
+ {
+-   /* There can be multiple fds wrapped inside a native_handle_t, but we
+-    * expect the 1st one pointing to the dma_buf. For multi-planar format,
+-    * there should only exist one undelying dma_buf. The other fd(s) could be
+-    * dups to the same dma_buf or point to the shared memory used to store
+-    * gralloc buffer metadata.
+-    */
+-   assert(handle);
++   const struct dbx_buffer *buf = dbx_buffer_get(handle);
++   return buf && dbx_buffer_vram_size(buf) ? buf : NULL;
++}
+ 
+-   if (handle->numFds < 1) {
+-      vn_log(NULL, "handle->numFds is %d, expected >= 1", handle->numFds);
+-      return -1;
+-   }
++static VkResult
++vn_android_dbx_import_memory(struct vn_device *dev,
++                             struct vn_image *img,
++                             const native_handle_t *handle,
++                             const VkAllocationCallbacks *alloc)
++{
++   const struct dbx_buffer *buf = vn_android_dbx_buffer(handle);
++   if (!buf)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+ 
+-   if (handle->data[0] < 0) {
+-      vn_log(NULL, "handle->data[0] < 0");
+-      return -1;
+-   }
++   const int fd = os_dupfd_cloexec(buf->vram_fd);
++   if (fd < 0)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+-   return handle->data[0];
++   const VkMemoryDedicatedAllocateInfo dedicated_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++      .image = vn_image_to_handle(img),
++   };
++   const VkImportMemoryFdInfoKHR import_info = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
++      .pNext = &dedicated_info,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
++      .fd = fd,
++   };
++   const VkMemoryAllocateInfo alloc_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = &import_info,
++      .allocationSize = dbx_buffer_vram_size(buf),
++      .memoryTypeIndex = buf->vram_type,
++   };
++   VkDeviceMemory mem;
++   VkResult result =
++      vn_AllocateMemory(vn_device_to_handle(dev), &alloc_info, alloc, &mem);
++   if (result != VK_SUCCESS) {
++      close(fd);
++      return result;
++   }
++   img->base.vk.anb_memory = mem;
++   return VK_SUCCESS;
+ }
+ 
+ static VkResult
+@@ -55,26 +79,20 @@ vn_android_image_from_anb_internal(struct vn_device *dev,
+ {
+    assert(vk_find_struct_const(create_info->pNext, NATIVE_BUFFER_ANDROID));
+ 
+-   VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info;
+-   VkSubresourceLayout layouts[VN_MAX_PLANES];
+-   VkResult result = vk_android_get_anb_layout(create_info, &mod_info,
+-                                               layouts, VN_MAX_PLANES);
+-   if (result != VK_SUCCESS)
+-      return result;
+-
+-   mod_info.pNext = create_info->pNext;
+    const VkExternalMemoryImageCreateInfo external_info = {
+       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+-      .pNext = &mod_info,
+-      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++      .pNext = create_info->pNext,
++      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+    };
+ 
+    /* create_info is a already local copy from the caller */
+    create_info->pNext = &external_info;
++   create_info->tiling = VK_IMAGE_TILING_OPTIMAL;
+ 
+    /* encoder will strip the Android specific pNext structs */
+    if (*out_img) {
+       /* driver side img obj has been created for deferred init like ahb */
++      (*out_img)->base.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+       return vn_image_init_deferred(dev, create_info, *out_img);
+    }
+ 
+@@ -88,7 +106,6 @@ vn_android_image_from_anb(struct vn_device *dev,
+                           struct vn_image **out_img)
+ {
+    VkImageCreateInfo local_create = *create_info;
+-   local_create.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+ 
+    struct vn_image *img = NULL;
+    VkResult result =
+@@ -96,8 +113,18 @@ vn_android_image_from_anb(struct vn_device *dev,
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   result =
+-      vk_android_import_anb(&dev->base.vk, create_info, alloc, &img->base.vk);
++   const VkNativeBufferANDROID *anb_info =
++      vk_find_struct_const(create_info->pNext, NATIVE_BUFFER_ANDROID);
++   result = vn_android_dbx_import_memory(dev, img, anb_info->handle, alloc);
++   if (result == VK_SUCCESS) {
++      const VkBindImageMemoryInfo bind_info = {
++         .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
++         .image = vn_image_to_handle(img),
++         .memory = img->base.vk.anb_memory,
++      };
++      result =
++         vn_BindImageMemory2(vn_device_to_handle(dev), 1, &bind_info);
++   }
+    if (result != VK_SUCCESS) {
+       vn_DestroyImage(vn_device_to_handle(dev), vn_image_to_handle(img),
+                       alloc);
+@@ -132,8 +159,8 @@ vn_android_get_wsi_memory(struct vn_device *dev,
+    if (result != VK_SUCCESS)
+       return VK_NULL_HANDLE;
+ 
+-   result = vk_android_import_anb_memory(&dev->base.vk, &img->base.vk,
+-                                         anb_info, &dev->base.vk.alloc);
++   result = vn_android_dbx_import_memory(dev, img, anb_info->handle,
++                                         &dev->base.vk.alloc);
+    if (result != VK_SUCCESS)
+       return VK_NULL_HANDLE;
+ 
+@@ -146,20 +173,15 @@ vn_android_ahb_image_init(struct vn_device *dev,
+                           struct vn_image *img)
+ {
+    VkImageCreateInfo *create_info = img->base.vk.android_deferred_create_info;
+-   VkResult result;
+ 
+    assert(create_info);
+ 
+-   VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info;
+-   VkSubresourceLayout layouts[VN_MAX_PLANES];
+-   result = vk_android_get_ahb_layout(ahb, &mod_info, layouts, VN_MAX_PLANES);
+-   if (result != VK_SUCCESS)
+-      return result;
+-   __vk_append_struct(create_info, &mod_info);
++   create_info->tiling = VK_IMAGE_TILING_OPTIMAL;
++   img->base.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+ 
+    VkExternalMemoryImageCreateInfo external_info = {
+       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+-      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+    };
+    __vk_append_struct(create_info, &external_info);
+ 
+@@ -176,14 +198,12 @@ vn_android_device_import_ahb(struct vn_device *dev,
+ 
+    const native_handle_t *handle =
+       AHardwareBuffer_getNativeHandle(mem_vk->ahardware_buffer);
+-   int dma_buf_fd = vn_android_gralloc_get_dma_buf_fd(handle);
+-   if (dma_buf_fd < 0)
++   const struct dbx_buffer *buf = vn_android_dbx_buffer(handle);
++   if (!buf)
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+ 
+-   uint32_t mem_type_bits = 0;
+-   result = vn_get_memory_dma_buf_properties(dev, dma_buf_fd, &mem_type_bits);
+-   if (result != VK_SUCCESS)
+-      return result;
++   const int dma_buf_fd = buf->vram_fd;
++   const uint32_t mem_type_bits = 1u << buf->vram_type;
+ 
+    const VkMemoryDedicatedAllocateInfo *dedicated_info =
+       vk_find_struct_const(alloc_info->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+@@ -214,7 +234,7 @@ vn_android_device_import_ahb(struct vn_device *dev,
+    if (!((1 << mem_vk->memory_type_index) & mem_reqs.memoryTypeBits))
+       mem_vk->memory_type_index = ffs(mem_reqs.memoryTypeBits) - 1;
+ 
+-   mem_vk->size = mem_reqs.size;
++   mem_vk->size = dbx_buffer_vram_size(buf);
+ 
+    int dup_fd = os_dupfd_cloexec(dma_buf_fd);
+    if (dup_fd < 0) {
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+index 0567b6d28af..247ac47c33b 100644
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -235,10 +235,10 @@ vn_cmd_fix_image_memory_barrier_common(const struct vn_image *img,
+       result.external_acquire_unmodified = true;
+ 
+       if (img->base.vk.sharing_mode == VK_SHARING_MODE_CONCURRENT) {
+-         *src_qfi = VK_QUEUE_FAMILY_FOREIGN_EXT;
++         *src_qfi = VK_QUEUE_FAMILY_EXTERNAL;
+          *dst_qfi = VK_QUEUE_FAMILY_IGNORED;
+       } else if (*dst_qfi == *src_qfi || *dst_qfi == cmd_pool_qfi) {
+-         *src_qfi = VK_QUEUE_FAMILY_FOREIGN_EXT;
++         *src_qfi = VK_QUEUE_FAMILY_EXTERNAL;
+          *dst_qfi = cmd_pool_qfi;
+       } else {
+          /* The barrier also defines a queue family ownership transfer, and
+@@ -256,10 +256,10 @@ vn_cmd_fix_image_memory_barrier_common(const struct vn_image *img,
+ 
+       if (img->base.vk.sharing_mode == VK_SHARING_MODE_CONCURRENT) {
+          *src_qfi = VK_QUEUE_FAMILY_IGNORED;
+-         *dst_qfi = VK_QUEUE_FAMILY_FOREIGN_EXT;
++         *dst_qfi = VK_QUEUE_FAMILY_EXTERNAL;
+       } else if (*src_qfi == *dst_qfi || *src_qfi == cmd_pool_qfi) {
+          *src_qfi = cmd_pool_qfi;
+-         *dst_qfi = VK_QUEUE_FAMILY_FOREIGN_EXT;
++         *dst_qfi = VK_QUEUE_FAMILY_EXTERNAL;
+       } else {
+          /* The barrier also defines a queue family ownership transfer, and
+           * this is the one that gets submitted to the destination queue
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+index 516a14c9e3f..9a13fa056f1 100644
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -308,6 +308,12 @@ vn_device_fix_create_info(const struct vn_device *dev,
+       }
+    }
+ 
++   if (physical_dev->external_memory.renderer_handle_type ==
++          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT &&
++       !app_exts->KHR_external_memory_fd) {
++      extra_exts[extra_count++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
++   }
++
+    if (app_exts->KHR_external_memory_fd ||
+        app_exts->EXT_external_memory_dma_buf || has_wsi) {
+       if (physical_dev->external_memory.renderer_handle_type ==
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+index 43d4d8b2e55..2ec929be3cf 100644
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -756,7 +756,8 @@ vn_GetImageDrmFormatModifierPropertiesEXT(
+ static VkImageAspectFlags
+ vn_image_get_aspect(struct vn_image *img, VkImageAspectFlags aspect)
+ {
+-   if (!img->deferred)
++   /* droidbox: deferred images have optimal tiling, not a modifier */
++   if (!img->deferred || img->base.vk.tiling == VK_IMAGE_TILING_OPTIMAL)
+       return aspect;
+ 
+    switch (aspect) {
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+index 1eb8ff7d446..5ed10db7b3c 100644
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1087,6 +1087,16 @@ vn_physical_device_init_external_memory(
+     * For vtest, the protocol does not support external memory import. So we
+     * only mask out the importable bit so that wsi over vtest can be supported.
+     */
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   /* droidbox: graphics buffers are opaque fds of the host's driver */
++   if (physical_dev->renderer_extensions.KHR_external_memory_fd) {
++      physical_dev->external_memory.renderer_handle_type =
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++      physical_dev->external_memory.supported_handle_types |=
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
++      return;
++   }
++#endif
+    if (physical_dev->renderer_extensions.EXT_external_memory_dma_buf) {
+       physical_dev->external_memory.renderer_handle_type =
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+@@ -1170,9 +1180,7 @@ vn_physical_device_get_native_extensions(
+       exts->KHR_external_semaphore_fd = true;
+ 
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+-   if (physical_dev->external_memory.renderer_handle_type &&
+-       renderer_exts->EXT_image_drm_format_modifier &&
+-       renderer_exts->EXT_queue_family_foreign) {
++   if (physical_dev->external_memory.renderer_handle_type) {
+       exts->ANDROID_external_memory_android_hardware_buffer = true;
+       exts->ANDROID_native_buffer = true;
+    }
+diff --git a/src/virtio/vulkan/vn_renderer_vtest.c b/src/virtio/vulkan/vn_renderer_vtest.c
+index 298ebd6a00b..617980b9b3d 100644
+--- a/src/virtio/vulkan/vn_renderer_vtest.c
++++ b/src/virtio/vulkan/vn_renderer_vtest.c
+@@ -744,6 +744,67 @@ vtest_bo_create_from_device_memory(
+    return VK_SUCCESS;
+ }
+ 
++/* droidbox: the fd is an opaque fd of the host's Vulkan driver, not a dma-buf */
++static VkResult
++vtest_bo_create_from_dma_buf(struct vn_renderer *renderer,
++                             VkDeviceSize size,
++                             int fd,
++                             VkMemoryPropertyFlags flags,
++                             struct vn_renderer_bo **out_bo)
++{
++   struct vtest *vtest = (struct vtest *)renderer;
++   uint32_t vtest_hdr[VTEST_HDR_SIZE] = {
++      [VTEST_CMD_LEN] = VCMD_RESOURCE_IMPORT_BLOB_SIZE,
++      [VTEST_CMD_ID] = VCMD_RESOURCE_IMPORT_BLOB,
++   };
++   const uint32_t args[VCMD_RESOURCE_IMPORT_BLOB_SIZE] = {
++      (uint32_t)size,
++      (uint32_t)(size >> 32),
++   };
++   char dummy = 0;
++   char cmsg_buf[CMSG_SPACE(sizeof(int))] = { 0 };
++   struct iovec iov = { &dummy, 1 };
++   struct msghdr msg = {
++      .msg_iov = &iov,
++      .msg_iovlen = 1,
++      .msg_control = cmsg_buf,
++      .msg_controllen = sizeof(cmsg_buf),
++   };
++   struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
++   cmsg->cmsg_level = SOL_SOCKET;
++   cmsg->cmsg_type = SCM_RIGHTS;
++   cmsg->cmsg_len = CMSG_LEN(sizeof(int));
++   memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
++
++   uint32_t res_id = 0;
++   mtx_lock(&vtest->sock_mutex);
++   vtest_write(vtest, vtest_hdr, sizeof(vtest_hdr));
++   vtest_write(vtest, args, sizeof(args));
++   ssize_t ret;
++   do {
++      ret = sendmsg(vtest->sock_fd, &msg, MSG_NOSIGNAL);
++   } while (ret < 0 && errno == EINTR);
++   if (ret == 1) {
++      vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
++      vtest_read(vtest, &res_id, sizeof(res_id));
++   }
++   mtx_unlock(&vtest->sock_mutex);
++   if (!res_id)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   struct vtest_bo *bo = util_sparse_array_get(&vtest->bo_array, res_id);
++   *bo = (struct vtest_bo){
++      .base = {
++         .refcount = VN_REFCOUNT_INIT(1),
++         .res_id = res_id,
++         .mmap_size = size,
++      },
++      .res_fd = -1,
++   };
++   *out_bo = &bo->base;
++   return VK_SUCCESS;
++}
++
+ static void
+ vtest_shmem_destroy_now(struct vn_renderer *renderer,
+                         struct vn_renderer_shmem *_shmem)
+@@ -865,6 +926,25 @@ vtest_wait(struct vn_renderer *renderer, const struct vn_renderer_wait *wait)
+    return result;
+ }
+ 
++/* droidbox: the guest kernel has no fence that the host could signal, so wait
++ * here and return -1, which means "already signaled".
++ */
++static int
++vtest_sync_export_syncobj(struct vn_renderer *renderer,
++                          struct vn_renderer_sync *sync,
++                          UNUSED bool sync_file)
++{
++   const uint64_t val = 1;
++   const struct vn_renderer_wait wait = {
++      .timeout = UINT64_MAX,
++      .syncs = &sync,
++      .sync_values = &val,
++      .sync_count = 1,
++   };
++   vtest_wait(renderer, &wait);
++   return -1;
++}
++
+ static VkResult
+ vtest_submit(struct vn_renderer *renderer,
+              const struct vn_renderer_submit_batch *batch)
+@@ -886,8 +966,8 @@ vtest_init_renderer_info(struct vtest *vtest)
+    info->pci.vendor_id = VTEST_PCI_VENDOR_ID;
+    info->pci.device_id = VTEST_PCI_DEVICE_ID;
+ 
+-   info->has_dma_buf_import = false;
+-   info->has_external_sync = false;
++   info->has_dma_buf_import = true;
++   info->has_external_sync = true;
+    info->has_timeline_sync = !VN_PERF(NO_TIMELINE_SYNC);
+    info->has_implicit_fencing = false;
+ 
+@@ -983,6 +1063,10 @@ static VkResult
+ vtest_init(struct vtest *vtest)
+ {
+    const char *socket_name = os_get_option("VTEST_SOCKET_NAME");
++#if DETECT_OS_ANDROID
++   if (!socket_name)
++      socket_name = "/dev/droidbox/venus.sock";
++#endif
+ 
+    util_sparse_array_init(&vtest->shmem_array, sizeof(struct vtest_shmem),
+                           1024);
+@@ -1032,7 +1116,7 @@ vtest_init(struct vtest *vtest)
+ 
+    vtest->base.bo_ops.create_from_device_memory =
+       vtest_bo_create_from_device_memory;
+-   vtest->base.bo_ops.create_from_dma_buf = NULL;
++   vtest->base.bo_ops.create_from_dma_buf = vtest_bo_create_from_dma_buf;
+    vtest->base.bo_ops.destroy = vtest_bo_destroy;
+    vtest->base.bo_ops.export_dma_buf = vtest_bo_export_dma_buf;
+    vtest->base.bo_ops.export_sync_file =
+@@ -1044,7 +1128,7 @@ vtest_init(struct vtest *vtest)
+    vtest->base.sync_ops.create = vtest_sync_create;
+    vtest->base.sync_ops.create_from_syncobj = NULL;
+    vtest->base.sync_ops.destroy = vtest_sync_destroy;
+-   vtest->base.sync_ops.export_syncobj = NULL;
++   vtest->base.sync_ops.export_syncobj = vtest_sync_export_syncobj;
+    vtest->base.sync_ops.reset = vtest_sync_reset;
+    vtest->base.sync_ops.read = vtest_sync_read;
+    vtest->base.sync_ops.write = vtest_sync_write;
+diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
+index 08ba58d8f14..0a5e3533525 100644
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -39,6 +39,7 @@
+ #include "c11/threads.h"
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/libsync.h"
++#include "droidbox_buffer.h"
+ #include "util/log.h"
+ #include "util/os_file.h"
+ #include "util/u_gralloc/u_gralloc.h"
+@@ -1095,6 +1096,28 @@ get_ahb_buffer_format_properties2(
+     * format is not in the Equivalence table.
+     */
+ 
++   const struct dbx_buffer *dbx =
++      dbx_buffer_get(AHardwareBuffer_getNativeHandle(buffer));
++   if (dbx) {
++      switch (dbx->real_format) {
++      case HAL_PIXEL_FORMAT_YV12:
++         external_format = VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM;
++         p->suggestedYcbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601;
++         p->suggestedYcbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
++         break;
++      case HAL_PIXEL_FORMAT_RGBX_8888:
++         external_format = VK_FORMAT_R8G8B8A8_UNORM;
++         break;
++      case HAL_PIXEL_FORMAT_BGRA_8888:
++         external_format = VK_FORMAT_B8G8R8A8_UNORM;
++         break;
++      default:
++         mesa_loge("Unsupported buffer format: %d", dbx->real_format);
++         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      }
++      goto finish;
++   }
++
+    struct u_gralloc_buffer_handle gr_handle = {
+       .handle = AHardwareBuffer_getNativeHandle(buffer),
+       .pixel_stride = desc.stride,
+@@ -1252,6 +1275,16 @@ vk_common_GetAndroidHardwareBufferPropertiesANDROID(
+ 
+    const native_handle_t *handle = AHardwareBuffer_getNativeHandle(buffer);
+    assert(handle && handle->numFds > 0);
++
++   const struct dbx_buffer *dbx = dbx_buffer_get(handle);
++   if (dbx) {
++      if (!dbx_buffer_vram_size(dbx))
++         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      pProperties->allocationSize = dbx_buffer_vram_size(dbx);
++      pProperties->memoryTypeBits = 1u << dbx->vram_type;
++      return VK_SUCCESS;
++   }
++
+    pProperties->allocationSize = lseek(handle->data[0], 0, SEEK_END);
+ 
+    VkMemoryFdPropertiesKHR fd_props = {

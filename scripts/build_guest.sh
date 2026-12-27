@@ -29,6 +29,6 @@ module() { # output, sources...
 }
 
 pids=()
-module hw/gralloc.droidbox.so "$DBX_REPO"/guest/gralloc/gralloc.c & pids+=($!)
+module hw/gralloc.droidbox.so "$DBX_REPO"/guest/gralloc/{gralloc,gpu}.c & pids+=($!)
 module hw/hwcomposer.droidbox.so "$DBX_REPO"/guest/hwcomposer/hwcomposer.c & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done

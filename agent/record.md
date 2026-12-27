@@ -15,6 +15,18 @@ Times are UTC, 2026-12-27, taken from command output (approximate where marked ~
 | 18:11 | Own guest graphics allocator on memfd works: SurfaceFlinger stays up. |
 | 18:13 | **Android 16 boots to completion in 16 s from clean data, no service crash-looping** (software GPU, stock kernel). Needed one check in libcutils patched, in 9 files. |
 | 18:17 | **Android runs in a window on display :100**, booted in 15 s. Own composer module, window app (SDL) and input agent. Drawing is still on the CPU (SwiftShader), about 20 to 47 fps while animating. |
+| 18:41 | **Guest driver is on the real GPU**: Android reports "Venus (Tesla T4)". Boot hung at first: ANGLE polled a fence fd of -1 forever. The driver no longer offers exportable fences, so ANGLE waits on Vulkan fences. |
+| 18:45 | **Android boots in 6 to 9 s and Settings scrolls at a steady 60 fps on the GPU** (1.5% janky frames). |
+| 18:46 | CPU check found the window at 87% of a core: display `:100` only has emulated OpenGL (llvmpipe). It now copies the picture directly there: 24%. |
+
+## CPU and memory
+
+`scripts/measure.sh`, 1280x720, 100% = one of 32 cores, memory in MiB.
+
+| Case | Android | Venus | GPU service | Window | fps |
+| --- | --- | --- | --- | --- | --- |
+| Home screen, still | 9.5% / 467 | 8.6% / 313 | 0.8% / 39 | 3.2% / 55 | - |
+| Settings, scrolling | 45.7% / 481 | 11.4% / 354 | 1.2% / 38 | 24.4% / 66 | 60.0 |
 
 ## Screenshots
 
@@ -25,11 +37,13 @@ Taken from display `:100`, stored in `agent/recimage/`.
 | ![](recimage/01-home-in-window.png) | Launcher in the droidbox window (CPU drawing) |
 | ![](recimage/02-app-drawer.png) | App drawer |
 | ![](recimage/03-about-android16.png) | Settings, about page |
+| ![](recimage/04-gpu-settings.png) | Settings drawn by the GPU at 60 fps |
 
 ## Decisions and limits
 
 - Test display is `:100` (user request).
 - Builds use all cores (user request): `-j$(nproc)`, 32 here.
-- GPU buffers will be plain shared memory (memfd). Whether the NVIDIA driver can export dma-bufs here is unknown: that check was refused by the permission system.
+- Graphics buffers are shared memory (memfd) plus an image in GPU memory shared by opaque fd; a host service copies between them (0.3 to 1.5 ms at 720p). The driver's dma-buf support is not used: checking it was refused by the permission system, and it is not needed.
 - Android SDK/NDK is not installed: the install step, which accepted the SDK licences, was refused. Building with open-source parts (clang, lld, AOSP headers) instead.
-- Apps (user decision): Chromium in place of Chrome, an open-source file manager in place of CX File Explorer, Firefox from Mozilla. Camera, mic and sound are tested on virtual devices.
+- Apps (user decision): tests use Chromium. The released image has only Firefox Nightly and an open-source file manager. Camera, mic and sound are tested on virtual devices.
+- Chromium test (user request): unsafe WebGPU on, Vulkan backend, game https://www.spawn.co/@ecoo/comet-night-7, with CPU and memory measured.

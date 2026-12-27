@@ -3,7 +3,9 @@
  * SurfaceFlinger composes everything with the GPU; the finished picture's shared memory is handed over. */
 #define LOG_TAG "hwcomposer.droidbox"
 #include <android/log.h>
+#include <dlfcn.h>
 #include <errno.h>
+#include <hardware/gralloc.h>
 #include <hardware/hardware.h>
 #include <hardware/hwcomposer2.h>
 #include <poll.h>
@@ -284,7 +286,24 @@ static int32_t present(hwc2_device_t *d, hwc2_display_t id, int32_t *fence) {
         c->target_fence = -1;
     }
     const struct dbx_buffer *b = dbx_buffer_get(c->target);
-    if (b) host_show(c, b);
+    if (b) {
+        /* Locking brings the GPU's picture into the shared memory that the window reads. */
+        static const gralloc_module_t *gralloc;
+        if (!gralloc) {
+            void *lib = dlopen("/vendor/lib64/hw/gralloc.droidbox.so", RTLD_NOW);
+            gralloc = lib ? dlsym(lib, HAL_MODULE_INFO_SYM_AS_STR) : NULL;
+        }
+        void *pixels;
+        if (!dbx_buffer_vram_size(b)) {
+            host_show(c, b);
+        } else if (gralloc && !gralloc->lock(gralloc, c->target, GRALLOC_USAGE_SW_READ_OFTEN, 0, 0, b->width,
+                                             b->height, &pixels)) {
+            host_show(c, b);
+            gralloc->unlock(gralloc, c->target);
+        } else {
+            c->dropped++;
+        }
+    }
     *fence = -1; /* already done with the buffer */
     return HWC2_ERROR_NONE;
 }
