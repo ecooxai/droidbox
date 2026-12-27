@@ -1,0 +1,9 @@
+# Input from the window on the host
+service droidbox-agent /system/bin/app_process -Djava.class.path=/vendor/framework/droidbox-agent.jar /system/bin --nice-name=droidbox-agent com.droidbox.agent.Main
+    class late_start
+    user system
+    group system input
+    disabled
+
+on property:sys.boot_completed=1
+    start droidbox-agent

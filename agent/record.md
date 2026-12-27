@@ -11,10 +11,10 @@ Times are UTC, 2026-12-27, taken from command output (approximate where marked ~
 | ~17:56 | Cause 1: legacy iptables modules missing on the host. Loaded them. |
 | 17:58 | Cause 2: `/data` on overlayfs breaks tombstoned. Uses a real directory now. |
 | ~17:59 | Cause 3: kernel 6.8 has no ashmem and the stock gralloc cannot use memfd, so SurfaceFlinger aborts and restarts zygote, audio and netd with it. Fix in progress. |
-
 | 18:08 | Host GPU renderer (virglrenderer with Venus) built from source. |
 | 18:11 | Own guest graphics allocator on memfd works: SurfaceFlinger stays up. |
 | 18:13 | **Android 16 boots to completion in 16 s from clean data, no service crash-looping** (software GPU, stock kernel). Needed one check in libcutils patched, in 9 files. |
+| 18:17 | **Android runs in a window on display :100**, booted in 15 s. Own composer module, window app (SDL) and input agent. Drawing is still on the CPU (SwiftShader), about 20 to 47 fps while animating. |
 
 ## Decisions and limits
 
