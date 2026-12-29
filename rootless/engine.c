@@ -71,7 +71,17 @@ static _Noreturn void jump(unsigned long pc, unsigned long *sp) {
 
 /* --- what a libc would have ---------------------------------------------------------------------------------- */
 
-void *memcpy(void *d, const void *s, size_t n) { char *a = d; const char *b = s; while (n--) *a++ = *b++; return d; }
+void *memcpy(void *d, const void *s, size_t n) {
+    char *a = d; const char *b = s;
+#if defined(__x86_64__)
+    __asm__ volatile("rep movsb" : "+D"(a), "+S"(b), "+c"(n) :: "memory");
+#else
+    typedef uint64_t __attribute__((aligned(1), may_alias)) word;
+    for (; n >= 8; n -= 8, a += 8, b += 8) *(word *)a = *(const word *)b;
+    while (n--) *a++ = *b++;
+#endif
+    return d;
+}
 void *memset(void *d, int v, size_t n) { volatile char *a = d; while (n--) *a++ = v; return d; }
 static size_t len(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 static int starts(const char *s, const char *with) { while (*with) if (*s++ != *with++) return 0; return 1; }
@@ -305,6 +315,9 @@ static __attribute__((noinline)) long guest_exec(int dir, const char *path, char
     return r;
 }
 
+#define SYSBIT (1ul << (SIGSYS - 1))
+#include "binder.c"
+
 /* --- the calls that are changed ------------------------------------------------------------------------------- */
 
 /* Which arguments are a folder and a path, and which holds flags where 0x100 is AT_SYMLINK_NOFOLLOW */
@@ -327,7 +340,6 @@ static const short g_other[] = {__NR_fchownat, __NR_readlinkat, __NR_getcwd, __N
     __NR_connect, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr, __NR_rt_sigaction, __NR_rt_sigprocmask, __NR_reboot};
 
 struct k_sigaction { void *handler; unsigned long flags; void *restorer; unsigned long mask; };
-#define SYSBIT (1ul << (SIGSYS - 1))
 
 static void set_ids(unsigned *id, long r, long e, long s) {
     if ((int)r != -1) id[0] = r;
@@ -382,9 +394,10 @@ static __attribute__((noinline)) long path_call(const struct path_call *c, long 
         follow = c->nr == __NR_openat ? !(flags & O_NOFOLLOW) && (flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL)
                                       : !(flags & AT_SYMLINK_NOFOLLOW);
     if (path && (*path || !(flags & AT_EMPTY_PATH) || c->nr == __NR_openat)) {
-        char out[PATH];
-        int bad = translate(c->dir < 0 ? AT_FDCWD : a[(int)c->dir], path, follow ? 0 : NOFOLLOW, out, NULL);
+        char out[PATH], g[PATH];
+        int bad = translate(c->dir < 0 ? AT_FDCWD : a[(int)c->dir], path, follow ? 0 : NOFOLLOW, out, g), ctx;
         if (bad) return bad;
+        if (c->nr == __NR_openat && (ctx = binder_context(g)) >= 0) return binder_open(ctx, flags);
         a[(int)c->path] = (long)out;
         if (c->dir >= 0) a[(int)c->dir] = AT_FDCWD;
         if (c->nr == __NR_mknodat && ((a[2] & 0170000) == 0020000 || (a[2] & 0170000) == 0060000)) a[2] = 0100000 | (a[2] & 0777), a[3] = 0;
@@ -444,6 +457,8 @@ static long handle(long nr, long *a, ucontext_t *uc) {
     case __NR_execveat: return guest_exec(a[0], (char *)a[1], (char **)a[2], (char **)a[3]);
     case __NR_renameat: a[4] = 0; return two_paths(__NR_renameat, a);
     case __NR_renameat2: case __NR_linkat: return two_paths(nr, a);
+    case __NR_mmap: return binder_mmap(a);
+    case __NR_ioctl: return binder_ioctl(a);
     case __NR_bind: case __NR_connect: return socket_call(nr, a[0], (void *)a[1], a[2]);
     case __NR_getuid: return g_id[0];
     case __NR_geteuid: return g_id[1];
@@ -478,7 +493,7 @@ static void on_call(int sig, siginfo_t *si, void *context) {
 
 /* Once per guest; it stays through fork and exec. */
 static void install_filter(void) {
-    static struct sock_filter f[160];
+    static struct sock_filter f[200];
     unsigned n = 0;
     unsigned long ip = (unsigned long)dbx_after_call;
 #define ADD(...) f[n++] = (struct sock_filter)__VA_ARGS__
@@ -496,6 +511,17 @@ static void install_filter(void) {
     for (size_t i = 0; i < NELEM(g_path_calls); i++) TRAP(g_path_calls[i].nr);
     for (size_t i = 0; i < NELEM(g_ignored); i++) TRAP(g_ignored[i]);
     for (size_t i = 0; i < NELEM(g_other); i++) TRAP(g_other[i]);
+    /* Binder: its ioctls, and the kind of mmap that only its library does */
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 0, 4));
+    ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[1])));
+    ADD(BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xff00));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 'b' << 8, 0, 6));
+    ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap, 0, 4));
+    ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[3])));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, MAP_PRIVATE | MAP_NORESERVE, 0, 2));
+    ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
+    ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)); /* not reached */
     ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     struct sock_fprog p = {n, f};
     CALL(prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
@@ -529,6 +555,7 @@ __attribute__((used)) _Noreturn void begin(unsigned long *sp) {
     CALL(rt_sigaction, SIGSYS, &s, 0, 8);
     CALL(rt_sigprocmask, SIG_UNBLOCK, &bit, 0, 8);
     if (first) {
+        binder_start();
         install_filter();
         CALL(chdir, g_root);
     }
