@@ -36,7 +36,8 @@ and GPU use. It is published on GitHub, and proven from the published files.
 
 `rootless/engine.c` works on this Linux computer as an ordinary user, x86_64 (2026-12-29): guest shell with uid 0, links, scripts,
 files, signals. 200 program starts take 1.4 s; a walk of /system takes 0.073 s against 0.011 s directly.
-The guest's Java machine starts (`dalvikvm64 -showversion`), and its own `init` boots its first stages: properties, linker setup, apexd, ueventd.
+The guest's Java machine starts (`dalvikvm64 -showversion`), and its own `init` boots up to starting all
+services (64-bit only), which then stop for lack of binder.
 arm64 compiles but has not run. Not yet run inside an Android app. Next: our own binder (nothing provides `/dev/binder`), which
 servicemanager and nearly all other services need. `rootless/prepare.sh` readies an unpacked root;
 `~/droidbox-work/rootless/init-log.sh SECONDS` tries init in its own process namespace, with the log in `kmsg.txt` beside it.
@@ -45,3 +46,14 @@ Start a guest program: `~/droidbox-work/rootless/x86_64/engine 0 ~/droidbox-work
 `rootless/build.sh` compiles it into `~/droidbox-work/rootless/ARCH/`.
 The unpacked Android 11 guest is `~/droidbox-work/rootless/r11` (its apex modules are plain folders, so nothing needs mounting).
 The app must have targetSdk 28 to run programs from its own data; `/dev/binder`'s manager is taken by the phone, hence our own binder.
+
+Plan for the binder (`rootless/binder.c`, part of the engine, so still no extra process per call):
+- State of all processes, nodes, references and transactions in one shared file mapped by each engine, behind one futex lock.
+  Per process its receive buffer is a file too; senders map the receiver's buffer and copy once, as the kernel's binder does.
+- Opening `/dev/{binder,hwbinder,vndbinder}` gives a Unix datagram socket: it can be polled (Looper needs that), a datagram
+  wakes the receiver, and SCM_RIGHTS on it carries file descriptors. Threads waiting inside the ioctl sleep on a futex.
+- Filter: trap only binder's ioctl numbers, and only mmap with PROT_READ and MAP_PRIVATE|MAP_NORESERVE, which libbinder uses;
+  the graphics driver's ioctls stay direct.
+- Death of a process: one watcher with a pidfd per process sends the death notices and dead replies.
+- Order: servicemanager + `service list`, then hwservicemanager, then zygote and system_server. Cut the services to the needed ones
+  (phantom process limit).

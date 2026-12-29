@@ -5,9 +5,20 @@ R=${1:?usage: prepare.sh ROOT}
 [ -x "$R/system/bin/init" ] || { echo "$R is not an Android root" >&2; exit 1; }
 # The modules under the names that apexd would mount them with
 ln -sfn com.android.art.debug "$R/system/apex/com.android.art"
+[ -L "$R/system/apex/com.android.vndk.v30" ] || rm -rf "$R/system/apex/com.android.vndk.v30" # an empty folder by init
 ln -sfn com.android.vndk.current "$R/system/apex/com.android.vndk.v30"
 # Kernel settings that init checks; see g_own_settings in engine.c
 mkdir -p "$R"/proc/sys/{kernel,vm}
 echo 0 > "$R/proc/sys/kernel/kptr_restrict"
 echo 32 > "$R/proc/sys/vm/mmap_rnd_bits"
 echo 16 > "$R/proc/sys/vm/mmap_rnd_compat_bits"
+# 64-bit only: the engine has no 32-bit side, and each phone process counts
+sed -i -E 's/^(ro\.(vendor\.)?product\.cpu\.abilist)=.*/\1=ABI64/; s/^(ro\.(vendor\.)?product\.cpu\.abilist32)=.*/\1=/; s/^(ro\.(vendor\.)?product\.cpu\.abilist64)=.*/\1=ABI64/; s/^ro\.zygote=.*/ro.zygote=zygote64/' \
+    "$R/system/build.prop" "$R/vendor/build.prop" "$R/vendor/default.prop"
+case $(od -An -tu2 -j18 -N2 "$R/system/bin/init" | tr -d ' ') in 62) abi=x86_64 ;; 183) abi=arm64-v8a ;; *) echo "unknown processor" >&2; exit 1 ;; esac
+sed -i "s/=ABI64\$/=$abi/" "$R/system/build.prop" "$R/vendor/build.prop"
+rc=$R/system/etc/init/hw
+[ -f "$rc/init.zygote64.rc" ] || sed '/^service zygote_secondary/,$d' "$rc/init.zygote64_32.rc" > "$rc/init.zygote64.rc"
+# No 32-bit programs, and no kernel events of devices to wait for
+sed -i -E '/^on .*abilist32=\*/,/^ *exec_start boringssl_self_test.*32/d; /^ *start ueventd$/d' "$rc/init.rc"
+[ ! -f "$R/vendor/etc/init/boringssl_self_test.rc" ] || sed -i -E '/^on .*abilist32=\*/,/^ *exec_start .*32/d' "$R/vendor/etc/init/boringssl_self_test.rc"
