@@ -765,6 +765,19 @@ static long ion_ioctl(long *a) {
     return CALL(ioctl, a[0], a[1], a[2]);
 }
 
+/* A folder's flags and quota number, which Android sets on what it makes in the shared storage. Many phones forbid an app these
+   calls, and Android then gives its apps no folder there. Nothing here needs them: there they look unset, and setting them works. */
+static long folder_ioctl(long *a) {
+    long r = CALL(ioctl, a[0], a[1], a[2]);
+    if (r != -EACCES && r != -EPERM) return r;
+    switch ((u32)a[1]) {
+    case _IOR('X', 31, char[28]): memset((void *)a[2], 0, 28); return 0;
+    case _IOR('f', 1, long): *(u32 *)a[2] = 0; return 0;
+    case _IOW('X', 32, char[28]): case _IOW('f', 2, long): return 0;
+    }
+    return r;
+}
+
 static long signal_action(long *a) {
     const struct k_sigaction *new = (void *)a[1];
     if (a[0] == SIGSYS) { if (a[2]) memset((void *)a[2], 0, sizeof(*new)); return 0; }
@@ -864,7 +877,12 @@ static long handle(long nr, long *a, ucontext_t *uc) {
     case __NR_renameat: a[4] = 0; return two_paths(__NR_renameat, a);
     case __NR_renameat2: case __NR_linkat: return two_paths(nr, a);
     case __NR_mmap: return binder_mmap(a);
-    case __NR_ioctl: return (a[1] & 0xff00) == 'I' << 8 ? ion_ioctl(a) : binder_ioctl(a);
+    case __NR_ioctl:
+        switch (a[1] >> 8 & 0xff) {
+        case 'I': return ion_ioctl(a);
+        case 'X': case 'f': return folder_ioctl(a);
+        }
+        return binder_ioctl(a);
     case __NR_sendmsg: case __NR_sendto: case __NR_writev: return send_call(nr, a);
     case __NR_socket: return new_socket(a);
     case __NR_bind: case __NR_connect: return socket_call(nr, a[0], (void *)a[1], a[2]);
@@ -951,11 +969,13 @@ static void install_filter(void) {
     ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0));
     ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
     ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
-    /* Binder and ion: their ioctls, and the kind of mmap that only its library does */
-    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 0, 5));
+    /* Binder, ion and folder_ioctl(): their ioctls, and the kind of mmap that only its library does */
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 0, 7));
     ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[1])));
     ADD(BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xff00));
-    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 'b' << 8, 1, 0));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 'b' << 8, 3, 0));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 'X' << 8, 2, 0));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 'f' << 8, 1, 0));
     ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 'I' << 8, 0, 6));
     ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
     ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap, 0, 4));

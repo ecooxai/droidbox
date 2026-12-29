@@ -142,6 +142,8 @@ S=${DBX_WORK:-$HOME/droidbox-work}/rootless/services
 cp "$S/droidbox-services.jar" "$R/system/framework/"
 for n in android settings; do mkdir -p "$R/system/product/overlay/droidbox-$n"; cp "$S/droidbox-$n-overlay.apk" "$R/system/product/overlay/droidbox-$n/"; done
 # adb at port 5566 of the host itself; see socket_call in engine.c
+# Its own version, by which Android notices an update and gives new built-in apps their permissions
+sed -i "s/^ro\.build\.version\.incremental=.*/ro.build.version.incremental=droidbox.$(date -u +%Y%m%d.%H%M%S)/" "$R/system/build.prop"
 sed -i '/^service\.adb\.tcp\.port=/d' "$R/system/build.prop"; echo service.adb.tcp.port=5566 >> "$R/system/build.prop"
 sed -i -E '/SYSTEMSERVERCLASSPATH/{s#:/system/framework/droidbox-services.jar##; s#$#:/system/framework/droidbox-services.jar#}' "$R/init.environ.rc"
 sed -i -E '/^ro\.hardware\.(gralloc|hwcomposer|audio\.primary)=/d' "$R/vendor/build.prop"

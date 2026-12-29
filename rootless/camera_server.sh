@@ -1,10 +1,10 @@
 #!/bin/bash
-# Builds the camera server of Android 11 as a 64-bit program for x86_64 from Android's own sources, since every image for that
-# processor has it as a 32-bit one, which the engine cannot run. (arm64's comes from an image, see media64.sh.)
-# usage: rootless/camera_server.sh; the result: ~/droidbox-work/rootless/x86_64/camera/{cameraserver,*.so}
+# Builds the camera server of Android 11 as a 64-bit program from Android's own sources. Every image for x86_64 has it as a 32-bit
+# one, which the engine cannot run, and Google's for arm64 is older than redroid's libraries, which it does not fit.
+# usage: rootless/camera_server.sh ROOT; the result: ~/droidbox-work/rootless/ARCH/camera/{cameraserver,*.so}
 set -euo pipefail
 . "$(dirname "$0")/../scripts/env.sh"
-O=$DBX_WORK/rootless/x86_64/camera
+O=$DBX_WORK/rootless/$DBX_ARCH/camera
 . "$DBX_REPO/rootless/native30.sh"
 C=$S/av/services/camera/libcameraservice; CXX+=(-I"$C")
 aidl "$S/av/camera/aidl" $(cd "$S/av/camera/aidl" && find . -name '*.aidl' ! -name ICamera.aidl ! -name ICameraClient.aidl -printf '%P\n')

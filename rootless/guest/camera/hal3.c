@@ -104,7 +104,7 @@ static int clamp(int64_t v, int low, int high) { return v < low ? low : v > high
 
 /* What kind of YUV the stream's dataspace asks for */
 static void yuv_kind(const camera3_stream_t *s, struct dbx_camera_target *t) {
-    uint32_t d = s->data_space, standard = d >> 16 & 63, range = d >> 27 & 7;
+    uint32_t d = s->format == FORMAT_PRIVATE && !s->data_space ? DATASPACE_VIDEO : s->data_space, standard = d >> 16 & 63, range = d >> 27 & 7;
     if (d == 0x101) standard = 2, range = 1;      /* the short names from before Android 7, */
     else if (d == 0x104) standard = 1, range = 2; /* which the video encoders still use */
     else if (d && d < 0x10000) range = 2;
@@ -303,7 +303,6 @@ static int configure(const camera3_device_t *d, camera3_stream_configuration_t *
         ALOGI("stream %u: %ux%u format %x dataspace %x", i, t->width, t->height, t->format, t->data_space);
         t->usage |= GRALLOC_USAGE_HW_CAMERA_WRITE | GRALLOC_USAGE_SW_WRITE_OFTEN;
         t->max_buffers = 4;
-        if (t->format == FORMAT_PRIVATE && !t->data_space) t->data_space = DATASPACE_VIDEO;
         if (t->width > w) w = t->width;
         if (t->height > h) h = t->height;
     }

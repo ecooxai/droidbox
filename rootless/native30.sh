@@ -1,6 +1,6 @@
-# Sourced by the scripts that build Android 11's 64-bit servers for x86_64 from Android's own sources: gets the sources and
+# Sourced by the scripts that build Android 11's 64-bit servers from Android's own sources: gets the sources and
 # offers `compile FILES` (into $O/obj) and `link`. $O is where the caller wants the result.
-S=$DBX_WORK/aosp11; ROOT=${1:-$DBX_WORK/rootless/x86_64/root}
+S=$DBX_WORK/aosp11; ROOT=${1:-$DBX_WORK/rootless/$DBX_ARCH/root}
 AIDL=${ANDROID_HOME:-$DBX_WORK/sdk}/build-tools/30.0.3/aidl
 NDK=${ANDROID_NDK:-$DBX_WORK/sdk/ndk/28.2.13676358}/toolchains/llvm/prebuilt/linux-x86_64
 mkdir -p "$S" "$O"/{gen,obj}
@@ -48,7 +48,7 @@ I=(-I"$DBX_REPO/rootless/guest/camera_server" -I"$G" -I"$S/av/camera/include" -I
     -I"$S/hidl/base/include" -I"$S/hidl/libhidlmemory/include" -I"$S/hidl/transport/include" -I"$S/hidl/transport/token/1.0/utils/include" -I"$S/fmq/include" -I"$S/fmq/base"
     -I"$V/external/libexif" -I"$V/external/libjpeg-turbo" -I"$V/external/libyuv/files/include" -I"$V/external/libyuv/include" -I"$V/external/libxml2/include")
 while read -r d; do I+=(-I"$d"); done < <(find "$V/out" -type d \( -name gen -o -path "*/gen/include" \))
-CXX=(clang++-15 --target=x86_64-linux-android30 --sysroot="$NDK/sysroot" -std=gnu++17 -nostdinc++ -isystem "$V/external/libcxx/include"
+CXX=(clang++-15 --target=${DBX_ARCH/arm64/aarch64}-linux-android30 --sysroot="$NDK/sysroot" -std=gnu++17 -nostdinc++ -isystem "$V/external/libcxx/include"
     -isystem "$V/external/libcxxabi/include" -O2 -fPIC -fvisibility=default -fno-exceptions -fno-rtti -DNDEBUG -DPAGE_SIZE=4096 -w
     -D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS -ferror-limit=8 "${I[@]}")
 build() { local o=$O/obj/$(basename "$1" .cpp).o; "${CXX[@]}" -c "$1" -o "$o.new" 2> "$o.log" && mv "$o.new" "$o" || { echo "== $1"; head -${LINES_SHOWN:-6} "$o.log"; return 1; }; }
@@ -62,5 +62,6 @@ compile() {
     [ $failed = 0 ] || { echo "$failed files failed"; exit 1; }
 }
 L=$ROOT/system/lib64; K=$S/vndk/x86_64/arch-x86_64/shared/vndk-core
-RT=$(find "$NDK/lib/clang" -name libclang_rt.builtins-x86_64-android.a)
+[ "$DBX_ARCH" = x86_64 ] || K=$L # there the root has them, see camera.sh
+RT=$(find "$NDK/lib/clang" -name "libclang_rt.builtins-${DBX_ARCH/arm64/aarch64}-android.a")
 LINK=("${CXX[@]}" -fuse-ld=lld-15 -nostdlib++ -nodefaultlibs -Wl,-z,max-page-size=4096 -Wl,--allow-shlib-undefined -s -L"$O" -L"$L")

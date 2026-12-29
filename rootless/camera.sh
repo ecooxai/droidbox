@@ -6,7 +6,10 @@ set -euo pipefail
 R=${1:?usage: camera.sh ROOT}; O=$DBX_WORK/rootless/$DBX_ARCH
 . "$DBX_REPO/rootless/image30.sh"
 if [ "$DBX_ARCH" = arm64 ]; then
-    take_programs bin/cameraserver
+    take_programs bin/cameraserver # for the libraries it needs
+    [ -f "$O/camera/cameraserver" ] || "$DBX_REPO/rootless/camera_server.sh" "$R"
+    cp "$O/camera/cameraserver" "$R/system/bin/"; cp "$O/camera/libcameraservice.so" "$R/system/lib64/"
+    chmod 755 "$R/system/bin/cameraserver"; chmod 644 "$R/system/lib64/libcameraservice.so"
 else # that image has a 32-bit one as well
     [ -f "$O/camera/cameraserver" ] || "$DBX_REPO/rootless/camera_server.sh" "$R"
     cp "$O/camera/cameraserver" "$R/system/bin/"; cp "$O"/camera/*.so "$R/system/lib64/"
@@ -16,6 +19,12 @@ else # that image has a 32-bit one as well
     chmod 644 "$R"/system/lib64/{libmediaplayerservice,android.hardware.cas*}.so
     chmod 755 "$R"/system/bin/{camera,media}server; chmod 644 "$R"/system/lib64/*camera*.so "$R"/system/lib64/lib{exif,yuv}.so
 fi
+# See guest/media_server/camera_frames.cpp
+[ -f "$O/frames/libdroidbox_frames.so" ] || "$DBX_REPO/rootless/camera_frames.sh" "$R"
+cp "$O/frames/libdroidbox_frames.so" "$R/system/lib64/"; chmod 644 "$R/system/lib64/libdroidbox_frames.so"
+rc=$R/system/etc/init/mediaserver.rc
+if grep -q LD_PRELOAD "$rc"; then sed -i 's/setenv LD_PRELOAD .*/setenv LD_PRELOAD libdroidbox_media.so:libdroidbox_frames.so/' "$rc"
+else sed -i '/^service media /a\    setenv LD_PRELOAD libdroidbox_frames.so' "$rc"; fi
 # An app may not raise this limit, and init gives up on a service when that fails
 sed -i "/rlimit rtprio/d" "$R/system/etc/init/cameraserver.rc"
 # The provider, which loads camera.droidbox.so
