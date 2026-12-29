@@ -342,7 +342,7 @@ static const short g_prctl[] = {PR_CAPBSET_DROP, PR_SET_SECUREBITS, PR_CAP_AMBIE
 static const short g_other[] = {__NR_fchownat, __NR_readlinkat, __NR_getcwd, __NR_execve, __NR_execveat, __NR_renameat, __NR_renameat2,
     __NR_linkat, __NR_fstat, __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid, __NR_getresuid, __NR_getresgid, __NR_setuid,
     __NR_setgid, __NR_setreuid, __NR_setregid, __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid, __NR_capget, __NR_bind,
-    __NR_connect, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr, __NR_rt_sigaction, __NR_rt_sigprocmask, __NR_reboot};
+    __NR_connect, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr, __NR_rt_sigaction, __NR_rt_sigprocmask, __NR_reboot, __NR_getsockname, __NR_getpeername};
 
 struct k_sigaction { void *handler; unsigned long flags; void *restorer; unsigned long mask; };
 
@@ -370,6 +370,24 @@ static __attribute__((noinline)) long socket_call(long nr, long fd, const struct
     if (n >= sizeof(b.sun_path)) return -ENAMETOOLONG;
     memcpy(b.sun_path, out, n + 1);
     return dbx_call(nr, fd, (long)&b, offsetof(struct sockaddr_un, sun_path) + n + 1, 0, 0, 0);
+}
+/* The names of sockets, as the guest gave them */
+static long socket_name_call(long nr, long *a) {
+    struct sockaddr_un b;
+    u32 *size = (u32 *)a[2], n = sizeof(b);
+    char p[sizeof(b.sun_path) + 1];
+    long r = dbx_call(nr, a[0], (long)&b, (long)&n, 0, 0, 0);
+    if (r || b.sun_family != AF_UNIX || n <= 3 || n > sizeof(b) || b.sun_path[0] != '/') return dbx_call(nr, a[0], a[1], a[2], 0, 0, 0);
+    size_t l = n - offsetof(struct sockaddr_un, sun_path);
+    memcpy(p, b.sun_path, l);
+    p[l] = 0;
+    l = guest_path(p, len(p));
+    p[l] = 0;
+    memcpy(b.sun_path, p, l + 1);
+    n = offsetof(struct sockaddr_un, sun_path) + l + 1;
+    memcpy((void *)a[1], &b, n < *size ? n : *size);
+    *size = n;
+    return 0;
 }
 static __attribute__((noinline)) long two_paths(long nr, long *a) {
     char x[PATH], y[PATH];
@@ -470,6 +488,7 @@ static long handle(long nr, long *a, ucontext_t *uc) {
     case __NR_mmap: return binder_mmap(a);
     case __NR_ioctl: return binder_ioctl(a);
     case __NR_bind: case __NR_connect: return socket_call(nr, a[0], (void *)a[1], a[2]);
+    case __NR_getsockname: case __NR_getpeername: return socket_name_call(nr, a);
     case __NR_getuid: return g_id[0];
     case __NR_geteuid: return g_id[1];
     case __NR_getgid: return g_id[3];

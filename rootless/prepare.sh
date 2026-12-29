@@ -3,10 +3,15 @@
 set -euo pipefail
 R=${1:?usage: prepare.sh ROOT}
 [ -x "$R/system/bin/init" ] || { echo "$R is not an Android root" >&2; exit 1; }
-# The modules under the names that apexd would mount them with
-ln -sfn com.android.art.debug "$R/system/apex/com.android.art"
-[ -L "$R/system/apex/com.android.vndk.v30" ] || rm -rf "$R/system/apex/com.android.vndk.v30" # an empty folder by init
-ln -sfn com.android.vndk.current "$R/system/apex/com.android.vndk.v30"
+# The modules under the names that apexd would mount them with; not links, since zygote checks the real paths
+module() { # FOLDER NAME
+    [ -d "$R/system/apex/$1" ] || return 0
+    [ ! -L "$R/system/apex/$2" ] || rm "$R/system/apex/$2"
+    [ ! -d "$R/system/apex/$2" ] || rmdir "$R/system/apex/$2" # an empty one by init
+    mv "$R/system/apex/$1" "$R/system/apex/$2"
+}
+module com.android.art.debug com.android.art
+module com.android.vndk.current com.android.vndk.v30
 # Kernel settings that init checks; see g_own_settings in engine.c
 mkdir -p "$R"/proc/sys/{kernel,vm}
 echo 0 > "$R/proc/sys/kernel/kptr_restrict"
@@ -29,3 +34,6 @@ on late-fs
     setprop bpf.progs_loaded 1
 RC
 chmod 644 "$R/system/etc/init/bpfloader.rc"
+# The engine provides these; programs look whether they are there before they open them
+mkdir -p "$R/dev/binderfs"
+for b in binder hwbinder vndbinder; do : > "$R/dev/binderfs/$b"; ln -sfn "/dev/binderfs/$b" "$R/dev/$b"; done
