@@ -22,6 +22,13 @@ until [ "$(timeout 5 adb connect $D > /dev/null 2>&1; timeout 5 adb -s $D shell 
 timeout 5 adb -s $D root; for i in 1 2 3 4 5 6 7 8; do sleep 1; adb disconnect $D > /dev/null 2>&1; timeout 5 adb connect $D > /dev/null; [ "$(timeout 5 adb -s $D shell id -u | tr -d '\r')" = 0 ] && break; done; [ "$(g id -u)" = 0 ]; check "adb root" $?
 g 'getprop ro.product.cpu.abi; uname -m; getprop ro.build.version.release'
 g settings put global device_provisioned 1; sleep 20
+# A program that does not end shows a fault of the engine: say where it waits
+(timeout 20 adb -s $D shell screencap -p /data/local/tmp/s.png) & sleep 8
+for p in $(procs); do if tr '\0' ' ' < "/proc/$p/cmdline" | grep -q 'bin/screencap'; then
+    echo "HANGS screencap $p"; grep -E 'State|SigBlk|SigPnd|ShdPnd|Threads' "/proc/$p/status"
+    for t in /proc/$p/task/*; do echo "$(cat "$t/comm") $(cat "$t/wchan") $(cat "$t/syscall")"; done
+    cp "/proc/$p/maps" "$O/hang.maps"; sudo gdb -p "$p" -batch -ex 'thread apply all info registers pc lr sp x0 x1 x2 x3 x8' -ex 'thread apply all x/160gx $sp' > "$O/hang.txt" 2>&1
+fi; done; wait %2 2>/dev/null
 g screencap -p /data/local/tmp/s.png; timeout 20 adb -s $D pull /data/local/tmp/s.png "$O/home.png"
 g dumpsys activity activities | grep -m1 -E 'mResumedActivity|ResumedActivity'
 ticks() { for p in $(procs); do sed 's/.*) //' "/proc/$p/stat" 2>/dev/null; done | awk '{s += $12 + $13} END {print s}'; }
@@ -33,7 +40,7 @@ if [ -n "$APP" ]; then
     timeout 120 adb -s $D install "$APP"; check "install an app" $?
     pkg=$(g pm list packages -3 | head -1 | sed 's/package://')
     g am start -a android.intent.action.VIEW -d https://example.com "$pkg"; sleep 25
-    g dumpsys activity processes | grep -q "ProcessRecord.*:$pkg/"; check "$pkg runs" $?
+    [ "$(g dumpsys activity processes | grep -c "ProcessRecord.*:$pkg/")" -gt 0 ]; check "$pkg runs" $?
     g screencap -p /data/local/tmp/s.png; timeout 20 adb -s $D pull /data/local/tmp/s.png "$O/app.png"
 fi
 n=$(g 'logcat -d -b crash' | tee "$O/crash.txt" | grep -c 'FATAL\|signal '); echo "crashes: $n"; [ "$n" = 0 ]; check "no crashes" $?

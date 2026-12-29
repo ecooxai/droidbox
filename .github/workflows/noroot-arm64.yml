@@ -16,7 +16,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -yq adb unzip
+      - run: sudo apt-get update -q && sudo apt-get install -yq adb unzip gdb
       - name: Get the app and Firefox
         run: |
           gh release download "$(cat tests/ci_release)" -p "droidbox-${{ matrix.kind }}-android-arm64.apk"
