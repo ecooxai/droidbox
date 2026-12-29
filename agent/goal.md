@@ -14,7 +14,7 @@ and GPU use. It is published on GitHub, and proven from the published files.
    the lite app, and both roots on Linux again. Measure CPU and RAM in every test.
    The full version keeps Wi-Fi, Bluetooth and phone parts; lite leaves them out.
 2. [ ] arm64 of it: build all parts with `DBX_ARCH=arm64`, 64-bit media programs from Google's image, test on GitHub's arm64 machine.
-3. [ ] Android 16 lite (`scripts/build_lite.sh`): built, never started.
+3. [x] Android 16 lite (`scripts/build_lite.sh`): starts on Linux x64, 400 MB idle (full: 493 MB). arm64 not started yet.
 4. [ ] Rooted Android 16 app: rebuild; test again: start over adb keeps running after Home, restart with one tap. Fix: a changed Downloads
    file stays old in the guest; the guest's volume should be full.
 5. [ ] GitHub release: Linux and rooted Android x64 + arm64, no-root Android, lite versions, checksums; each file below 2 GB.

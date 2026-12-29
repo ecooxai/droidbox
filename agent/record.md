@@ -147,3 +147,24 @@ file stays old in the guest, sound is quiet.
 ![Firefox plays a video in the no-root app, drawn by the GPU](recimage/noroot-gpu-firefox-video.png)
 ![Wikipedia in Firefox, no-root app](recimage/noroot-firefox-wikipedia.png)
 ![Home screen, no-root app](recimage/noroot-app-home.png)
+
+Android 16 on Linux x64, lite and full with the same method, 2026-12-29 (memory is anon + shared, 100 = one core):
+
+| Image | Boot | Idle | Firefox's first page open |
+|---|---|---|---|
+| Lite | 8 s | 0% CPU, 400 MB, 60 processes | 32% CPU, 806 MB, 65 processes |
+| Full | 8 s | 0% CPU, 493 MB, 79 processes | 32% CPU, 936 MB, 85 processes |
+
+![Lite (left) and full (right)](recimage/lite-and-full-android16-linux.png)
+
+No-root Android 11 on GitHub's arm64 machine (Linux, no window, no phone GPU, sound not listened to), 2026-12-29:
+
+| Version | Boot | Idle | MediaPlayer | Firefox |
+|---|---|---|---|---|
+| Full | 10 s | 0% CPU, 66 processes, 1031 MB | plays | installs, starts |
+| Lite | 32 s | 0% CPU, 57 processes, 951 MB | plays | installs, starts |
+
+Before this the media server could not start on arm64 (its library wants an older libaudioclient), which held up the BOOT_COMPLETED
+broadcast for 60 s, twice. In the full version the media server crashed once during boot and was started again by init.
+
+![Firefox on arm64](recimage/noroot-arm64-firefox.png)
