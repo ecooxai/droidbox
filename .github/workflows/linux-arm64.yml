@@ -1,0 +1,30 @@
+# Runs the Linux arm64 package of a (draft) release on an arm64 machine: start, screen, Firefox, sound, end.
+name: Linux arm64
+on:
+  push:
+    branches: [ci-arm64]
+jobs:
+  run:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    permissions:
+      contents: write # drafts are only visible to those who may write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install what the README asks for
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq zstd "linux-modules-extra-$(uname -r)" libsdl2-2.0-0 libpulse0 libyuv0 \
+            libturbojpeg libvulkan1 mesa-vulkan-drivers libepoxy0 libgbm1 xvfb pulseaudio x11-apps imagemagick adb
+      - name: Get the package
+        run: |
+          mkdir pkg && gh release download "$(cat tests/ci_release)" -p 'droidbox-linux-arm64.tar' -O - | tar x -C pkg --strip-components=1
+          ls -la pkg pkg/*
+          ldd pkg/bin/* pkg/libexec/* | grep -i "not found" || true
+      - name: Run
+        run: bash tests/ci_linux.sh pkg out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: out, path: out }
