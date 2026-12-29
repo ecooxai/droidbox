@@ -52,10 +52,14 @@ for b in binder hwbinder vndbinder; do : > "$R/dev/binderfs/$b"; ln -sfn "/dev/b
 # init would show the linker's settings through a bind mount, which there is none of: write them where they are looked for
 rm -rf "$R"/linkerconfig/*
 sed -i -E 's#(linkerconfig --target) /linkerconfig/bootstrap$#\1 /linkerconfig#; s#^( *chmod 644) /linkerconfig/bootstrap/#\1 /linkerconfig/#; s#^( *copy) /linkerconfig/bootstrap/#\1 /linkerconfig/#; /mount none .*linkerconfig/d' "$rc/init.rc"
-cp "${DBX_WORK:-$HOME/droidbox-work}/rootless/${abi/arm64-v8a/arm64}/audio_service" "$R/vendor/bin/hw/android.hardware.audio.service"
+own=${DBX_WORK:-$HOME/droidbox-work}/rootless/${abi/arm64-v8a/arm64}
+small() { [ "$(od -An -tu1 -j4 -N1 "$1" | tr -d ' ')" = 1 ]; } # a 32-bit program
+cp "$own/audio_service" "$R/vendor/bin/hw/android.hardware.audio.service"
+f="$R/vendor/bin/hw/android.hardware.media.omx@1.0-service"; ! small "$f" || cp "$own/omx_service" "$f"
 # Where the media server is a 32-bit program: one that says no, since Android waits for it
-[ "$(od -An -tu1 -j4 -N1 "$R/system/bin/mediaserver" | tr -d ' ')" != 1 ] ||
-    cp "${DBX_WORK:-$HOME/droidbox-work}/rootless/${abi/arm64-v8a/arm64}/no_media" "$R/system/bin/mediaserver"
+f="$R/system/bin/mediaserver"; ! small "$f" || cp "$own/no_media" "$f"
+f="$R/system/bin/cameraserver"; sed -i '/^config\.disable_cameraservice=/d' "$R/system/build.prop"
+! small "$f" || echo config.disable_cameraservice=true >> "$R/system/build.prop"
 # Services that cannot work here are not started: 32-bit ones, and those for hardware, kernel events and the phone network
 off=" ueventd wificond vendor.wifi_hal_legacy vendor.ril-daemon vendor.sensors-hal-2-1-mock traced traced_probes traced_perf heapprofd usbd
  vendor.bluetooth-1-1 vendor.gnss-2-1 vendor.power.stats-hal-1-0-mock iorapd mdnsd incidentd storaged "
