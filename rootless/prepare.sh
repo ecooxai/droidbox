@@ -19,6 +19,13 @@ case $(od -An -tu2 -j18 -N2 "$R/system/bin/init" | tr -d ' ') in 62) abi=x86_64 
 sed -i "s/=ABI64\$/=$abi/" "$R/system/build.prop" "$R/vendor/build.prop"
 rc=$R/system/etc/init/hw
 [ -f "$rc/init.zygote64.rc" ] || sed '/^service zygote_secondary/,$d' "$rc/init.zygote64_32.rc" > "$rc/init.zygote64.rc"
+chmod 644 "$rc/init.zygote64.rc" # init skips files that others may write
 # No 32-bit programs, and no kernel events of devices to wait for
 sed -i -E '/^on .*abilist32=\*/,/^ *exec_start boringssl_self_test.*32/d; /^ *start ueventd$/d' "$rc/init.rc"
 [ ! -f "$R/vendor/etc/init/boringssl_self_test.rc" ] || sed -i -E '/^on .*abilist32=\*/,/^ *exec_start .*32/d' "$R/vendor/etc/init/boringssl_self_test.rc"
+# The kernel's network programs need root. Say that they are loaded, as netd waits for that.
+cat > "$R/system/etc/init/bpfloader.rc" <<'RC'
+on late-fs
+    setprop bpf.progs_loaded 1
+RC
+chmod 644 "$R/system/etc/init/bpfloader.rc"

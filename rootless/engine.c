@@ -333,7 +333,12 @@ static const struct path_call g_path_calls[] = {
 /* Calls that need a privilege, for things which here simply are as they are */
 static const short g_ignored[] = {__NR_mount, __NR_umount2, __NR_setgroups, __NR_capset, __NR_fchown, __NR_setxattr, __NR_lsetxattr,
     __NR_fsetxattr, __NR_chroot, __NR_unshare, __NR_setns, __NR_sethostname, __NR_setdomainname, __NR_swapon,
-    __NR_init_module, __NR_finit_module, __NR_delete_module, __NR_syslog, __NR_settimeofday, __NR_clock_settime};
+    __NR_init_module, __NR_finit_module, __NR_delete_module, __NR_syslog, __NR_settimeofday, __NR_clock_settime, __NR_seccomp};
+/* Tried, and fine if not permitted: priorities and limits */
+static const short g_tried[] = {__NR_setpriority, __NR_prlimit64, __NR_sched_setscheduler, __NR_sched_setparam, __NR_sched_setattr, __NR_ioprio_set,
+    __NR_mlockall};
+/* prctl's options that need a privilege; and seccomp, as filters of the guest would not know the engine */
+static const short g_prctl[] = {PR_CAPBSET_DROP, PR_SET_SECUREBITS, PR_CAP_AMBIENT, PR_SET_SECCOMP};
 static const short g_other[] = {__NR_fchownat, __NR_readlinkat, __NR_getcwd, __NR_execve, __NR_execveat, __NR_renameat, __NR_renameat2,
     __NR_linkat, __NR_fstat, __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid, __NR_getresuid, __NR_getresgid, __NR_setuid,
     __NR_setgid, __NR_setreuid, __NR_setregid, __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid, __NR_capget, __NR_bind,
@@ -421,7 +426,12 @@ static long signal_action(long *a) {
 static long handle(long nr, long *a, ucontext_t *uc) {
     for (size_t i = 0; i < NELEM(g_path_calls); i++) if (g_path_calls[i].nr == nr) return path_call(&g_path_calls[i], a);
     for (size_t i = 0; i < NELEM(g_ignored); i++) if (g_ignored[i] == nr) return 0;
+    for (size_t i = 0; i < NELEM(g_tried); i++) if (g_tried[i] == nr) {
+        long r = dbx_call(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+        return r == -EPERM || r == -EACCES ? 0 : r;
+    }
     switch (nr) {
+    case __NR_prctl: return 0;
     case __NR_rt_sigaction: return signal_action(a);
     case __NR_rt_sigprocmask: { /* on return from this handler the mask is the saved one: change that */
         unsigned long *m = (unsigned long *)&uc->uc_sigmask, old = *m, s;
@@ -493,7 +503,7 @@ static void on_call(int sig, siginfo_t *si, void *context) {
 
 /* Once per guest; it stays through fork and exec. */
 static void install_filter(void) {
-    static struct sock_filter f[200];
+    static struct sock_filter f[240];
     unsigned n = 0;
     unsigned long ip = (unsigned long)dbx_after_call;
 #define ADD(...) f[n++] = (struct sock_filter)__VA_ARGS__
@@ -511,6 +521,11 @@ static void install_filter(void) {
     for (size_t i = 0; i < NELEM(g_path_calls); i++) TRAP(g_path_calls[i].nr);
     for (size_t i = 0; i < NELEM(g_ignored); i++) TRAP(g_ignored[i]);
     for (size_t i = 0; i < NELEM(g_other); i++) TRAP(g_other[i]);
+    for (size_t i = 0; i < NELEM(g_tried); i++) TRAP(g_tried[i]);
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl, 0, 2 * NELEM(g_prctl) + 2));
+    ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[0])));
+    for (size_t i = 0; i < NELEM(g_prctl); i++) TRAP(g_prctl[i]);
+    ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     /* Binder: its ioctls, and the kind of mmap that only its library does */
     ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 0, 4));
     ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[1])));
