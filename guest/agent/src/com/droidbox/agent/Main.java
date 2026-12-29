@@ -33,7 +33,12 @@ public final class Main {
 
     public static void main(String[] args) throws Exception {
         Looper.prepareMainLooper();
-        Class<?> c = Class.forName("android.hardware.input.InputManagerGlobal");
+        Class<?> c;
+        try {
+            c = Class.forName("android.hardware.input.InputManagerGlobal");
+        } catch (ClassNotFoundException e) { // before Android 14
+            c = Class.forName("android.hardware.input.InputManager");
+        }
         inputManager = c.getMethod("getInstance").invoke(null);
         inject = c.getMethod("injectInputEvent", InputEvent.class, int.class);
         while (true) {

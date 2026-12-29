@@ -345,7 +345,7 @@ static const short g_other[] = {__NR_mount, __NR_fchownat, __NR_readlinkat, __NR
     __NR_linkat, __NR_fstat, __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid, __NR_getresuid, __NR_getresgid, __NR_setuid,
     __NR_setgid, __NR_setreuid, __NR_setregid, __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid, __NR_capget, __NR_bind,
     __NR_connect, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr, __NR_rt_sigaction, __NR_rt_sigprocmask, __NR_reboot, __NR_getsockname, __NR_getpeername,
-    __NR_timerfd_create, __NR_fchown, __NR_setxattr, __NR_lsetxattr, __NR_fsetxattr};
+    __NR_timerfd_create, __NR_sigaltstack, __NR_fchown, __NR_setxattr, __NR_lsetxattr, __NR_fsetxattr};
 
 struct k_sigaction { void *handler; unsigned long flags; void *restorer; unsigned long mask; };
 
@@ -559,6 +559,44 @@ static long signal_action(long *a) {
     return CALL(rt_sigaction, a[0], new ? &s : 0, a[2], a[3]);
 }
 
+/* A guest's signal handler makes calls that end up in ours, on the same stack: the 16 KB that Android gives a thread for
+   its signal handlers do not hold both. Each gets a larger one, of which only what is used takes memory. What the
+   thread asked for is kept at its lower end. Returning from our handler sets the stack that UC names. */
+#define SIGNAL_STACK (96 * 1024)
+#define SIGNAL_STACK_MARK 0x6b63617453786264ul
+struct own_stack { unsigned long mark; stack_t asked; };
+static long signal_stack(const stack_t *new, stack_t *old, ucontext_t *uc) {
+    stack_t now = uc->uc_stack, want = {0};
+    unsigned long at = uc->uc_mcontext.
+#if defined(__x86_64__)
+        gregs[REG_RSP];
+#else
+        sp;
+#endif
+    int on = !(now.ss_flags & SS_DISABLE) && at - (unsigned long)now.ss_sp < now.ss_size;
+    struct own_stack *own = !(now.ss_flags & SS_DISABLE) && now.ss_size == SIGNAL_STACK ? now.ss_sp : NULL;
+    if (own && own->mark != SIGNAL_STACK_MARK) own = NULL;
+    if (new) want = *new; /* both may be the same */
+    if (old) {
+        *old = own ? own->asked : now;
+        old->ss_flags = (old->ss_flags & ~SS_ONSTACK) | (on ? SS_ONSTACK : 0);
+    }
+    if (!new) return 0;
+    if (on) return -EPERM;
+    if (want.ss_flags & SS_DISABLE) want = (stack_t){.ss_flags = SS_DISABLE};
+    else if (want.ss_size < 2048) return -ENOMEM;
+    else if (want.ss_size < SIGNAL_STACK) {
+        long m = CALL(mmap, 0, SIGNAL_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (FAILED(m)) return m;
+        *(struct own_stack *)m = (struct own_stack){SIGNAL_STACK_MARK, want};
+        want.ss_sp = (void *)m;
+        want.ss_size = SIGNAL_STACK;
+    }
+    uc->uc_stack = want;
+    if (own) CALL(munmap, own, SIGNAL_STACK);
+    return 0;
+}
+
 static long handle(long nr, long *a, ucontext_t *uc) {
     for (size_t i = 0; i < NELEM(g_path_calls); i++) if (g_path_calls[i].nr == nr) return path_call(&g_path_calls[i], a);
     for (size_t i = 0; i < NELEM(g_ignored); i++) if (g_ignored[i] == nr) return 0;
@@ -568,6 +606,7 @@ static long handle(long nr, long *a, ucontext_t *uc) {
     }
     switch (nr) {
     case __NR_prctl: return 0;
+    case __NR_sigaltstack: return signal_stack((void *)a[0], (void *)a[1], uc);
     case __NR_mount: return mount_call(a);
     case __NR_rt_sigaction: return signal_action(a);
     case __NR_rt_sigprocmask: { /* on return from this handler the mask is the saved one: change that */

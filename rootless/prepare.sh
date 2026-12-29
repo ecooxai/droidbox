@@ -1,8 +1,9 @@
 #!/bin/bash
-# Makes an unpacked Android 11 root ready for the no-root engine. usage: rootless/prepare.sh ROOT
+# Makes an unpacked Android 11 root ready for the no-root engine. usage: rootless/prepare.sh ROOT [lite]
+# lite: without the parts of a phone that a guest does not need, and tuned for little memory
 # Takes the guest's own programs from where rootless/build.sh put them.
 set -euo pipefail
-R=${1:?usage: prepare.sh ROOT}
+R=${1:?usage: prepare.sh ROOT [lite]}; LITE=${2:-}
 [ -x "$R/system/bin/init" ] || { echo "$R is not an Android root" >&2; exit 1; }
 # The modules under the names that apexd would mount them with; not links, since zygote checks the real paths
 module() { # FOLDER NAME
@@ -47,6 +48,7 @@ cp "${DBX_WORK:-$HOME/droidbox-work}/rootless/${abi/arm64-v8a/arm64}/audio_servi
 # Services that cannot work here are not started: 32-bit ones, and those for hardware, kernel events and the phone network
 off=" ueventd wificond vendor.wifi_hal_legacy vendor.ril-daemon vendor.sensors-hal-2-1-mock traced traced_probes traced_perf heapprofd usbd
  vendor.bluetooth-1-1 vendor.gnss-2-1 vendor.power.stats-hal-1-0-mock iorapd mdnsd incidentd storaged "
+[ -z "$LITE" ] || off+="statsd mediametrics gpu credstore "
 for f in "$R"/system/etc/init/*.rc "$rc"/*.rc "$R"/vendor/etc/init/*.rc "$R"/vendor/etc/init/hw/*.rc "$R"/system/apex/*/etc/*.rc; do
     [ -f "$f" ] || continue
     names=
@@ -62,9 +64,75 @@ for f in "$R"/system/etc/init/*.rc "$rc"/*.rc "$R"/vendor/etc/init/*.rc "$R"/ven
 done
 # Others wait for what is declared here and does not come
 rm -f "$R"/vendor/etc/vintf/manifest/android.hardware.{sensors,gnss,wifi,power.stats}@*.xml
+python3 -I - "$R" <<'PY'
+# What the vendor manifest declares, but has no 64-bit program or is off, would be waited for as well
+import re, sys
+root = sys.argv[1]; path = root + "/vendor/etc/vintf/manifest.xml"; text = open(path).read()
+gone = ["android.hardware.bluetooth"]
+omx = open(root + "/vendor/bin/hw/android.hardware.media.omx@1.0-service", "rb").read(5)
+if omx[4] == 1: gone.append("android.hardware.media.omx")
+text = re.sub(r" *<hal .*?</hal>\n", lambda m: "" if re.search("<name>(.*?)</name>", m[0])[1] in gone else m[0], text, flags=re.S)
+open(path, "w").write(text)
+PY
 # netd talks to these through a pipe and gives up without an answer; the phone has its own firewall
 for t in iptables-restore ip6tables-restore; do
     rm -f "$R/system/bin/$t"
     printf "%s\n" "#!/system/bin/sh" 'while read -r l; do case $l in "#PING") echo "$l" ;; esac; done' > "$R/system/bin/$t"
     chmod 755 "$R/system/bin/$t"
 done
+# The screen, sound and input of the window on the host
+L=${DBX_WORK:-$HOME/droidbox-work}/out/${abi/arm64-v8a/arm64}/vendor
+cp "$L"/lib64/hw/{gralloc,hwcomposer,audio.primary}.droidbox.so "$R/vendor/lib64/hw/"
+mkdir -p "$R/vendor/framework" "$R/dev/droidbox"; cp "$L/framework/droidbox-agent.jar" "$R/vendor/framework/"
+sed -i -E '/^ro\.hardware\.(gralloc|hwcomposer|audio\.primary)=/d' "$R/vendor/build.prop"
+printf 'ro.hardware.%s=droidbox\n' gralloc hwcomposer audio.primary >> "$R/vendor/build.prop"
+cat > "$R/system/etc/init/droidbox.rc" <<'RC'
+service droidbox-agent /system/bin/app_process -Djava.class.path=/vendor/framework/droidbox-agent.jar /system/bin --nice-name=droidbox-agent com.droidbox.agent.Main
+    class late_start
+    user system
+    group system input
+    disabled
+
+on property:sys.boot_completed=1
+    start droidbox-agent
+
+# Without a battery Android would be an unplugged phone at 0 %. The level goes first: Android shuts down at 0.
+service droidbox-setup /system/bin/sh /system/bin/droidbox-setup
+    class late_start
+    user root
+    group root
+    oneshot
+    disabled
+
+on property:sys.boot_completed=1
+    start droidbox-setup
+RC
+cat > "$R/system/bin/droidbox-setup" <<'SH'
+#!/system/bin/sh
+cmd battery set -f level 100; cmd battery set -f ac 1; cmd battery set -f status 5; cmd battery set -f present 1
+SH
+chmod 644 "$R/system/etc/init/droidbox.rc"; chmod 755 "$R/system/bin/droidbox-setup"
+[ -n "$LITE" ] || exit 0
+
+# --- lite ---
+# Apps for the phone network, Bluetooth, NFC, printing, backup, calendars and set-up by a company
+for a in Bluetooth BluetoothMidiService NfcNci SecureElement PrintSpooler BuiltInPrintService PrintRecommendationService LocalTransport \
+    SharedStorageBackup BackupRestoreConfirmation WallpaperBackup ManagedProvisioning DynamicSystemInstallationService Traceur EasterEgg CtsShimPrebuilt \
+    CtsShimPrivPrebuilt CompanionDeviceManager MmsService SimAppDialog TeleService QuickSearchBox CalendarProvider Calendar BookmarkProvider MtpService \
+    MusicFX PhotoTable BasicDreams LiveWallpapersPicker StatementService; do
+    rm -rf "$R"/system/{app,priv-app,product/app,product/priv-app,system_ext/app,system_ext/priv-app}/$a
+done
+# System UI of this version does not start without the Wi-Fi feature, which costs nothing: there is no Wi-Fi service behind it
+sed -i -E '/"android\.(hardware\.(bluetooth|nfc|telephony|location|sensor)|software\.(print|backup|managed_users|companion_device_setup))/d' "$R"/vendor/etc/permissions/*.xml
+sed -i -E '/^(ro\.config\.low_ram|ro\.radio\.noril|dalvik\.vm\.heap(startsize|targetutilization|minfree|maxfree))=/d' "$R/vendor/build.prop" "$R/system/build.prop"
+cat >> "$R/vendor/build.prop" <<'P'
+ro.config.low_ram=true
+ro.radio.noril=yes
+dalvik.vm.heapstartsize=8m
+dalvik.vm.heaptargetutilization=0.75
+dalvik.vm.heapminfree=512k
+dalvik.vm.heapmaxfree=8m
+persist.traced.enable=0
+P
+# Fewer idle apps stay in memory
+echo "settings put global activity_manager_constants max_cached_processes=4" >> "$R/system/bin/droidbox-setup"
