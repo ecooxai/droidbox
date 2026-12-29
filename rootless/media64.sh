@@ -27,3 +27,7 @@ while [ ${#todo[@]} -gt 0 ]; do
         have "$l" || { take "lib64/$l" 644; todo+=("lib64/$l"); }
     done
 done
+# See guest/media_fit.c
+cp "$DBX_WORK/rootless/arm64/libdroidbox_media.so" "$R/system/lib64/"
+rc=$R/system/etc/init/mediaserver.rc
+grep -q LD_PRELOAD "$rc" || sed -i '/^service media /a\    setenv LD_PRELOAD libdroidbox_media.so' "$rc"

@@ -20,8 +20,9 @@ jobs:
       - name: Get the app and Firefox
         run: |
           gh release download "$(cat tests/ci_release)" -p "droidbox-${{ matrix.kind }}-android-arm64.apk"
-          gh release download "$(cat tests/ci_release)" -p FirefoxNightly-arm64.apk
-      - run: bash tests/ci_noroot.sh "droidbox-${{ matrix.kind }}-android-arm64.apk" out FirefoxNightly-arm64.apk
+          gh release download "$(cat tests/ci_release)" -p FirefoxNightly-arm64.apk -p MediaTest.jar -p v.mp4
+      - env: { MEDIA_JAR: MediaTest.jar, MEDIA_FILE: v.mp4 }
+        run: bash tests/ci_noroot.sh "droidbox-${{ matrix.kind }}-android-arm64.apk" out FirefoxNightly-arm64.apk
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "out-${{ matrix.kind }}", path: out }

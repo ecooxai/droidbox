@@ -1,5 +1,5 @@
 #!/bin/bash
-# ci_noroot.sh APK OUT [APP.apk]: boots the Android 11 of the no-root app on a Linux machine of the same processor, as an ordinary user.
+# [MEDIA_JAR=JAR MEDIA_FILE=FILE] ci_noroot.sh APK OUT [APP.apk]: boots the Android 11 of the no-root app on a Linux machine of the same processor, as an ordinary user.
 # Shows that the engine and the guest work there. The app itself, its window and the phone's GPU are not part of this.
 set -uo pipefail
 APK=$(realpath "$1"); mkdir -p "$2"; O=$(realpath "$2"); APP=${3:+$(realpath "$3")}; W=$(mktemp -d "$O/run.XXXX"); R=$W/r; fail=0; D=127.0.0.1:5566
@@ -36,6 +36,12 @@ a=$(ticks); sleep 10; b=$(ticks)
 for p in $(procs); do awk '/^Pss:/{print $2}' "/proc/$p/smaps_rollup" 2>/dev/null; done | awk -v c=$(((b - a) / 10)) '{s += $1} END {print "idle: " c "% CPU, " NR " processes, " int(s / 1024) " MB"}' | tee "$O/idle.txt"
 g ping -c1 -W3 "$(ip -4 route show default | awk '{print $3; exit}')" | tail -2
 g service list | grep -E 'media\.(player|codec|audio_flinger|camera)|drm'
+g logcat -d | grep -E 'CANNOT LINK|Timeout of broadcast' | cut -c1-200 | sort -u -k6 | head
+if [ -n "${MEDIA_JAR:-}" ]; then # MediaTest.java and a file to play
+    timeout 60 adb -s $D push "$MEDIA_JAR" /data/local/tmp/t.jar; timeout 60 adb -s $D push "$MEDIA_FILE" /data/local/tmp/t.mp4
+    g CLASSPATH=/data/local/tmp/t.jar app_process / MediaTest /data/local/tmp/t.mp4 | tee "$O/media.txt"
+    grep -q 'MEDIA OK' "$O/media.txt"; check "media player" $?
+fi
 if [ -n "$APP" ]; then
     timeout 120 adb -s $D install "$APP"; check "install an app" $?
     pkg=$(g pm list packages -3 | head -1 | sed 's/package://')

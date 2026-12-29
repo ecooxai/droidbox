@@ -13,6 +13,8 @@ for a in "${@:-$DBX_ARCH}"; do
         "$NDK/clang" --target="${a/arm64/aarch64}-linux-android30" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-parentheses \
             "$DBX_REPO/rootless/guest/$p.c" $([ $p != no_media ] || echo -lbinder_ndk) -o "$o/$p"
     done
+    [ "$a" != arm64 ] || "$NDK/clang" --target=aarch64-linux-android30 -std=gnu11 -O2 -s -Wall -Wextra -Werror -shared -fPIC -Wl,-z,undefs \
+        -Wl,-soname,libdroidbox_media.so "$DBX_REPO/rootless/guest/media_fit.c" -o "$o/libdroidbox_media.so"
     echo "built $o/engine and services"
 done
 # The part in Android's system server, compiled against stubs of what the SDK does not show
