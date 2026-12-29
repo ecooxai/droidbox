@@ -28,6 +28,10 @@ static int g_display = -1;
 static unsigned g_connection; /* counts them, so that a late answer does not go to the next one */
 static AHardwareBuffer *g_slot[DBX_PHONE_SLOTS];
 static struct dbx_phone_frame g_last;
+static int g_turn; /* how the guest turned its screen, quarter turns as Android's Surface.ROTATION_*; its pictures are not turned */
+static JavaVM *g_vm;
+static jclass g_native;
+static jmethodID g_turned;
 
 static pthread_mutex_t g_input_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_input = -1;
@@ -74,16 +78,29 @@ static void on_shown(void *context, ASurfaceTransactionStats *stats) {
     free(w);
 }
 
-/* Needs the lock; takes the fence. */
+/* Needs the lock: the size of the guest's picture when it is upright, and its scale in the window */
+static float upright(int *w, int *h) {
+    *w = g_turn & 1 ? g_last.height : g_last.width;
+    *h = g_turn & 1 ? g_last.width : g_last.height;
+    if (!*w || !*h) return 1;
+    float x = (float)g_width / *w, y = (float)g_height / *h;
+    return x < y ? x : y;
+}
+
+/* Needs the lock; takes the fence. F is, or is about to be, g_last. */
 static int show(const struct dbx_phone_frame *f, int fence, int tell) {
     if (!g_layer || !f->width || !g_slot[f->slot]) return -1;
     ASurfaceTransaction *t = ASurfaceTransaction_create();
     ASurfaceTransaction_setBuffer(t, g_layer, g_slot[f->slot], fence);
-    float x = (float)g_width / f->width, y = (float)g_height / f->height, k = x < y ? x : y;
-    int w = f->width * k + .5f, h = f->height * k + .5f;
+    static const int32_t back[] = {ANATIVEWINDOW_TRANSFORM_IDENTITY, ANATIVEWINDOW_TRANSFORM_ROTATE_270,
+                                   ANATIVEWINDOW_TRANSFORM_ROTATE_180, ANATIVEWINDOW_TRANSFORM_ROTATE_90};
+    int w, h;
+    float k = upright(&w, &h);
+    w = w * k + .5f;
+    h = h * k + .5f;
     ARect from = {0, 0, f->width, f->height};
     ARect to = {(g_width - w) / 2, (g_height - h) / 2, (g_width + w) / 2, (g_height + h) / 2};
-    ASurfaceTransaction_setGeometry(t, g_layer, &from, &to, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+    ASurfaceTransaction_setGeometry(t, g_layer, &from, &to, back[g_turn]);
     if (tell) {
         struct shown *c = malloc(sizeof(*c));
         *c = (struct shown){g_connection, f->sequence, g_layer};
@@ -188,6 +205,14 @@ static void send_input(struct dbx_input e) {
     pthread_mutex_unlock(&g_input_lock);
 }
 
+static void tell_turned(void) {
+    JNIEnv *env;
+    if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL)) return;
+    (*env)->CallStaticVoidMethod(env, g_native, g_turned);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*g_vm)->DetachCurrentThread(g_vm);
+}
+
 static void *input_thread(void *arg) {
     int l = (int)(intptr_t)arg;
     for (;;) {
@@ -196,8 +221,13 @@ static void *input_thread(void *arg) {
         pthread_mutex_lock(&g_input_lock);
         g_input = s;
         pthread_mutex_unlock(&g_input_lock);
-        char ignored[64]; /* how the guest's screen is turned: the picture is shown as it is */
-        while (TEMP_FAILURE_RETRY(read(s, ignored, sizeof(ignored))) > 0) {}
+        for (int32_t v; TEMP_FAILURE_RETRY(recv(s, &v, sizeof(v), MSG_WAITALL)) == (ssize_t)sizeof(v);) {
+            pthread_mutex_lock(&g_lock);
+            g_turn = ntohl(v) & 3;
+            show(&g_last, -1, 0);
+            pthread_mutex_unlock(&g_lock);
+            tell_turned();
+        }
         pthread_mutex_lock(&g_input_lock);
         g_input = -1;
         pthread_mutex_unlock(&g_input_lock);
@@ -219,7 +249,9 @@ static void start(void *(*f)(void *), void *arg) {
 #define JAVA(type, name) JNIEXPORT type JNICALL Java_com_droidbox_app_Native_##name
 
 JAVA(void, start)(JNIEnv *env, jclass c, jstring dir) {
-    (void)c;
+    (*env)->GetJavaVM(env, &g_vm);
+    g_native = (*env)->NewGlobalRef(env, c);
+    g_turned = (*env)->GetStaticMethodID(env, c, "turned", "()V");
     const char *d = (*env)->GetStringUTFChars(env, dir, NULL);
     strlcpy(g_dir, d, sizeof(g_dir));
     (*env)->ReleaseStringUTFChars(env, dir, d);
@@ -241,8 +273,8 @@ JAVA(void, surface)(JNIEnv *env, jclass c, jobject surface, jint width, jint hei
 JAVA(void, touch)(JNIEnv *env, jclass c, jint action, jint id, jfloat x, jfloat y, jboolean more) {
     (void)env; (void)c;
     pthread_mutex_lock(&g_lock);
-    int w = g_last.width, h = g_last.height;
-    float kx = w ? (float)g_width / w : 1, ky = h ? (float)g_height / h : 1, k = kx < ky ? kx : ky;
+    int w, h;
+    float k = upright(&w, &h);
     x = (x - (g_width - w * k) / 2) / k;
     y = (y - (g_height - h * k) / 2) / k;
     pthread_mutex_unlock(&g_lock);
@@ -255,6 +287,15 @@ JAVA(void, touch)(JNIEnv *env, jclass c, jint action, jint id, jfloat x, jfloat 
 JAVA(void, key)(JNIEnv *env, jclass c, jint action, jint code, jint scan, jint meta, jint repeat) {
     (void)env; (void)c;
     send_input((struct dbx_input){.type = DBX_KEY, .action = action, .code = code, .x = scan, .a = meta, .b = repeat});
+}
+
+/* How the guest's screen is turned, plus 4 if it is wide when it is not turned; -1 without a picture */
+JAVA(jint, turn)(JNIEnv *env, jclass c) {
+    (void)env; (void)c;
+    pthread_mutex_lock(&g_lock);
+    int t = g_display >= 0 && g_last.width ? g_turn | (g_last.width > g_last.height) << 2 : -1;
+    pthread_mutex_unlock(&g_lock);
+    return t;
 }
 
 /* 0: nothing, 1: the guest runs, 2: and its picture is here */

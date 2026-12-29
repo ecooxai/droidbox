@@ -54,5 +54,7 @@ module hw/hwcomposer.droidbox.so "$DBX_REPO"/guest/hwcomposer/hwcomposer.c & pid
 module hw/audio.primary.droidbox.so "$DBX_REPO"/guest/audio/audio.c & pids+=($!)
 module libdroidbox_vold.so "$DBX_REPO"/guest/vold/vold.c & pids+=($!)
 module libdroidbox_netd.so "$DBX_REPO"/guest/netd/netd.c & pids+=($!)
+module libdroidbox_inet.so "$DBX_REPO"/guest/inet/inet.c & pids+=($!)
+module libdroidbox_servicemanager.so "$DBX_REPO"/guest/servicemanager/servicemanager.c & pids+=($!)
 camera & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done

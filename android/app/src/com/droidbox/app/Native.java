@@ -13,4 +13,12 @@ final class Native {
     static native void touch(int action, int id, float x, float y, boolean more);
     static native void key(int action, int code, int scan, int meta, int repeat);
     static native int state();
+    static native int turn();
+
+    static volatile Runnable onTurned;
+    /** From a thread of the native side */
+    static void turned() {
+        Runnable r = onTurned;
+        if (r != null) r.run();
+    }
 }

@@ -17,15 +17,18 @@ echo "built droidbox-enter"
 image=$DBX_IMAGE:${DBX_TAG:-dev}
 o=$DBX_WORK/android/$DBX_ARCH
 "$DBX_REPO/scripts/build_guest.sh" >/dev/null
+"$DBX_REPO/scripts/build_agent.sh" >/dev/null
 c=$(docker create --platform "$PLATFORM" "$image" x); trap 'docker rm "$c" >/dev/null' EXIT
 t=$(mktemp -d "$DBX_WORK/root.XXXXXX")
 trap 'docker rm "$c" >/dev/null; sudo rm -rf "$t"' EXIT
-docker export "$c" | python3 "$DBX_REPO/scripts/android_root.py" "$OUT/vendor/lib64/libdroidbox_netd.so" |
+docker export "$c" | python3 "$DBX_REPO/scripts/android_root.py" "$OUT/vendor/lib64" |
     sudo tar -x --xattrs --xattrs-include='*' --numeric-owner -C "$t"
 sudo chown 0:0 "$t"; sudo chmod 755 "$t"
 # The newest modules, in case the image is older
-tar -c --mode=go-w --owner=0 --group=2000 -C "$DBX_REPO/image" vendor -C "$OUT" vendor/lib64 vendor/bin | sudo tar -x -C "$t"
-sudo mv "$t/vendor/lib64/libdroidbox_vold.so" "$t/system/lib64/"
+tar -c --mode=go-w --owner=0 --group=2000 -C "$DBX_REPO/image" vendor -C "$OUT" vendor/lib64 vendor/bin vendor/framework | sudo tar -x -C "$t"
+sudo mv "$t"/vendor/lib64/libdroidbox_{vold,servicemanager}.so "$t/system/lib64/"
+sudo rm "$t"/vendor/lib64/libdroidbox_{netd,inet}.so
+grep -q LD_PRELOAD "$t/system/etc/init/servicemanager.rc" || { echo "the image is too old: run build_image.sh" >&2; exit 1; }
 sudo chmod 755 "$t"/vendor/bin/{gpu_config.sh,droidbox-camera}
 # Compressed and read-only, as Android's own partitions are
 sudo mkfs.erofs -zlz4 "$o/root.img.new" "$t" >/dev/null

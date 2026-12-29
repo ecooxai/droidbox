@@ -2,6 +2,8 @@ package com.droidbox.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.os.Bundle;
@@ -32,6 +34,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private volatile boolean working; // the thread that installs and starts
     private volatile String message;  // from it
     private boolean wasRunning;
+    private volatile boolean refused; // no root
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -46,7 +49,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         text.setTextSize(16);
         text.setGravity(Gravity.CENTER);
         text.setPadding(48, 48, 48, 48);
-        text.setTextIsSelectable(true);
         FrameLayout all = new FrameLayout(this);
         all.addView(screen);
         all.addView(text);
@@ -64,7 +66,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
-        GuestService.run(this); // now with what the user allowed
+        if (!refused) GuestService.run(this); // now with what the user allowed
     }
 
     @Override public void onWindowFocusChanged(boolean has) {
@@ -78,19 +80,25 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void begin() {
         if (working) return;
         working = true;
+        refused = false;
         message = "Android is starting…";
         Rect size = getWindowManager().getMaximumWindowMetrics().getBounds();
+        boolean turned = (getDisplay().getRotation() & 1) != 0; // the guest gets the size of the phone held as it is meant to be
+        int width = turned ? size.height() : size.width(), height = turned ? size.width() : size.height();
         int dpi = getResources().getConfiguration().densityDpi, fps = Math.round(getDisplay().getRefreshRate());
         new Thread(() -> {
             try {
                 guest.install(percent -> message = "Android is being unpacked: " + percent + " %");
-                guest.writeScript(size.width(), size.height(), dpi, fps);
+                guest.writeScript(width, height, dpi, fps);
                 message = "Android is starting…\n\nIf you are asked, allow root for droidbox.";
-                if (Native.state() == 0 && !guest.start())
+                if (Native.state() == 0 && !guest.start()) {
+                    refused = true;
+                    stopService(new Intent(this, GuestService.class));
                     message = "droidbox needs root to run Android, and this phone did not give it.\n\n"
                             + "On a phone that is rooted, allow droidbox in the root manager and open it again.\n\n"
                             + "With a computer, on an emulator or a phone with a debuggable system:\n\n"
                             + "adb root\nadb shell sh " + guest.script;
+                }
             } catch (IOException e) {
                 message = "Android could not be unpacked:\n" + e.getMessage();
             }
@@ -103,16 +111,31 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             int state = Native.state();
             if (state == Native.SHOWN) {
                 text.setVisibility(View.GONE);
+                turn();
             } else {
                 text.setVisibility(View.VISIBLE);
                 if (wasRunning && state == 0) message = "Android has ended.\n" + log() + "\n\nTouch to start it again.";
                 else if (state == Native.RUNS) message = "Android is starting…";
-                if (!message.contentEquals(text.getText())) text.setText(message);
+                if (!message.contentEquals(text.getText())) {
+                    text.setText(message);
+                    text.setTextIsSelectable(refused); // to copy the commands; otherwise the first touch would only select
+                    text.setClickable(true);
+                }
             }
             if (state != 0) wasRunning = true;
             handler.postDelayed(this, state == Native.SHOWN ? 1000 : 300);
         }
     };
+
+    /** Turns with the guest: an app there that wants the screen wide gets the phone's screen wide. */
+    private void turn() {
+        int t = Native.turn();
+        if (t < 0) return;
+        final int up = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, down = ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT,
+                left = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE, right = ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE;
+        int want = (t < 4 ? new int[] {up, left, down, right} : new int[] {left, down, right, up})[t & 3];
+        if (getRequestedOrientation() != want) setRequestedOrientation(want);
+    }
 
     private String log() {
         try {
@@ -126,6 +149,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @Override protected void onStart() {
         super.onStart();
         handler.post(look);
+        Native.onTurned = () -> handler.post(this::turn);
         text.setOnClickListener(v -> {
             if (!wasRunning || Native.state() != 0) return;
             wasRunning = false;
@@ -138,6 +162,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @Override protected void onStop() {
         super.onStop();
         handler.removeCallbacks(look);
+        Native.onTurned = null;
         press(SLEEP); // nothing is drawn for a screen that nobody sees; sound goes on
     }
 

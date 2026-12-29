@@ -10,7 +10,8 @@ $S shell "touch /data/data/$P/files/run/stop 2>/dev/null; pkill -TERM -x droidbo
 say "installing: $(timeout $((WAIT*2)) $A -s $H install -r "$APK" 2>&1 | tail -1)"
 [ "${3:-}" = keep ] || say "clearing data: $($S shell pm clear $P)"
 for p in CAMERA RECORD_AUDIO POST_NOTIFICATIONS; do $S shell pm grant $P android.permission.$p; done
-$S shell am start -n $P/.MainActivity >/dev/null; f=/data/data/$P/files
+f=/data/data/$P/files; $S shell rm -f $f/start.sh # an older one
+$S shell am start -n $P/.MainActivity >/dev/null
 until $S shell "[ -f $f/start.sh ] && [ -f $f/version ]"; do sleep 1; $S shell pidof $P >/dev/null || { say "the app crashed"; $S shell "logcat -d -b crash | tail -20"; exit 1; }; [ $((SECONDS-t)) -gt $((WAIT*2)) ] && { say "never unpacked"; exit 1; }; done
 say "unpacked"; $S shell "sh $f/start.sh"; $S forward tcp:$PORT tcp:5565 >/dev/null; b=$SECONDS
 while [ $((SECONDS-b)) -lt $WAIT ]; do sleep 1; timeout 4 $A connect 127.0.0.1:$PORT >/dev/null 2>&1

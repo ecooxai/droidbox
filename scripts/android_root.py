@@ -4,7 +4,7 @@
 Kernels of Android phones have no pid namespaces, so the guest's init is not process 1 there, and it may not change
 the host's /sys or attach cgroup programs.
 
-usage: docker export CONTAINER | android_root.py libdroidbox_netd.so > root.tar
+usage: docker export CONTAINER | android_root.py FOLDER_OF_HELPERS > root.tar
 """
 import io
 import pathlib
@@ -51,15 +51,27 @@ def init_rc(text):
 
 def netd_rc(text):
     first = b"    class main\n"
-    return text.replace(first, first + b"    setenv LD_PRELOAD libdroidbox_netd.so\n", 1)
+    if text.count(first) != 1:
+        sys.exit("netd.rc: not as expected")
+    return text.replace(first, first + b"    setenv LD_PRELOAD libdroidbox_netd.so\n"
+                                       b"    socket droidbox_inet seqpacket 0666 root root\n")
+
+
+def zygote_rc(text):
+    first = b"    class main\n"
+    if first not in text:
+        sys.exit("zygote.rc: not as expected")
+    return text.replace(first, first + b"    setenv LD_PRELOAD libdroidbox_inet.so\n")
 
 
 CHANGES = {"system/lib64/libprocessgroup_setup.so": cgroup_setup, "system/bin/init": init,
-           "system/etc/init/hw/init.rc": init_rc, "system/etc/init/netd.rc": netd_rc}
+           "system/etc/init/hw/init.rc": init_rc, "system/etc/init/netd.rc": netd_rc,
+           "system/etc/init/hw/init.zygote64.rc": zygote_rc}
+HELPERS = "libdroidbox_netd.so", "libdroidbox_inet.so"
 
 
 def main():
-    helper = pathlib.Path(sys.argv[1]).read_bytes()
+    helpers = pathlib.Path(sys.argv[1])
     left = dict(CHANGES)
     with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as src, \
             tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT) as dst:
@@ -80,9 +92,11 @@ def main():
         ipc = tarfile.TarInfo("ipc")  # init makes it, but here the root is read-only
         ipc.type, ipc.mode = tarfile.DIRTYPE, 0o777
         dst.addfile(ipc)
-        so = tarfile.TarInfo("system/lib64/libdroidbox_netd.so")
-        so.size, so.mode = len(helper), 0o644
-        dst.addfile(so, io.BytesIO(helper))
+        for name in HELPERS:
+            helper = (helpers / name).read_bytes()
+            so = tarfile.TarInfo(f"system/lib64/{name}")
+            so.size, so.mode = len(helper), 0o644
+            dst.addfile(so, io.BytesIO(helper))
 
 
 main()

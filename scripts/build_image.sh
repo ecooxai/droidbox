@@ -9,12 +9,15 @@ cp -r "$OUT/vendor/." "$CTX/vendor/"
 [ -d "$OUT/patched/system" ] || sudo python3 -I "$DBX_REPO/scripts/patch_memfd.py" "$ROOTFS" "$OUT/patched"
 cp -r "$OUT/patched/vendor/." "$CTX/vendor/"
 cp -r "$OUT/patched/system" "$CTX/system"
-# vold with its helper (guest/vold)
+# vold and servicemanager with their helpers (guest/vold, guest/servicemanager)
 mkdir -p "$CTX/system/etc/init" "$CTX/system/lib64"
-mv "$CTX/vendor/lib64/libdroidbox_vold.so" "$CTX/system/lib64/"
+mv "$CTX"/vendor/lib64/libdroidbox_{vold,servicemanager}.so "$CTX/system/lib64/"
+rm "$CTX"/vendor/lib64/libdroidbox_{netd,inet}.so # only on Android hosts; see android_root.py
 sed '/^service vold /,/^    class core/ s|^    class core|&\n    setenv LD_PRELOAD libdroidbox_vold.so|' \
     "$ROOTFS/system/etc/init/vold.rc" > "$CTX/system/etc/init/vold.rc"
-grep -q LD_PRELOAD "$CTX/system/etc/init/vold.rc"
+sed '/^service servicemanager /a\    setenv LD_PRELOAD libdroidbox_servicemanager.so' \
+    "$ROOTFS/system/etc/init/servicemanager.rc" > "$CTX/system/etc/init/servicemanager.rc"
+for s in vold servicemanager; do grep -q LD_PRELOAD "$CTX/system/etc/init/$s.rc"; done
 python3 -I "$DBX_REPO/scripts/media_profiles.py" "$CTX/vendor/etc"
 find "$CTX/vendor" "$CTX/system" -type d -exec chmod 755 {} +
 find "$CTX/vendor" "$CTX/system" -type f -exec chmod 644 {} +
