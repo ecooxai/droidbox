@@ -232,3 +232,15 @@ The emulator has no root manager; a small stand-in for `su` answered the rooted 
 | 20:17 | Intro video, 66 s, 1080p at 60 fps | done |
 
 ![Aquarium: droidbox left, the phone itself right (from the intro video)](recimage/phone-aquarium-guest-host.jpg)
+
+## Release 1.0.0 published, 2026-12-29
+
+| UTC | Step | Result |
+|---|---|---|
+| 20:29 | Full, x86_64 emulator, cleared data | up after 37 s, Downloads 11/11, idle 0%, 959 MB, second start 15 s |
+| 20:39 | Release v1.0.0 public: no-root APKs, Linux packages, intro video | files downloaded again (APKs, video), checksums right |
+| 20:43 | Lite as downloaded from GitHub, x86_64 emulator, cleared data | up after 33 s, Downloads 11/11, 863 MB, second start 14 s; 23% CPU about 25 s after the Downloads check, 5% a little later |
+
+Not done: Firefox video in these two runs (its welcome page was in front), the published arm64 APKs on the phone.
+
+![Lite from GitHub, fresh start](recimage/noroot-github-lite-fresh.png)

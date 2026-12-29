@@ -10,11 +10,11 @@ and GPU use. It is published on GitHub, and proven from the published files.
 
 The user paused the rooted app: only the no-root app (Android 11) until they say otherwise.
 
-1. [ ] Rebuild the no-root roots and APKs (x86_64 + arm64, full + lite). The packed ones lack the Gallery fix, the arm64 camera server and
+1. [x] Rebuild the no-root roots and APKs (x86_64 + arm64, full + lite). The packed ones lack the Gallery fix, the arm64 camera server and
    the version mark: `rootless/build_root.sh [lite]`, then `scripts/build_apk.sh noroot [lite]`.
 2. [ ] Test them: x86_64 lite incl. second start; on the phone (`adb -s 192.168.88.3:5555`) a fresh start, camera photo and video, sound,
    microphone, Downloads, CPU and memory; then the full edition. UI work goes to a Sonnet agent with low effort.
-3. [ ] GitHub release v1.0.0 with the no-root APKs and the intro video: download the APK from it, install, clear data, start fresh, verify.
+3. [x] Published and checked on the x86_64 emulator; open: the published arm64 APK on the phone, `draft-0` still to delete. GitHub release v1.0.0 with the no-root APKs and the intro video: download the APK from it, install, clear data, start fresh, verify.
    Remove the draft `draft-0`.
 4. [ ] Bring `android-host` into `main`.
 5. [ ] WebGL in the guest is slower than on the phone: 10,000 fish 13 fps against 28 fps. Find where the time goes.
