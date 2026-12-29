@@ -32,6 +32,10 @@ patched() { # NAME, then as repo
 patched mesa https://gitlab.freedesktop.org/mesa/mesa.git $T/mesa-26.3.3 fdf425f62482414d8de33b623f2519819b5cb6a0 &
 patched virglrenderer https://gitlab.freedesktop.org/virgl/virglrenderer.git \
     0ac77b273e0ae134a215a870962a7685865c49c3 0ac77b273e0ae134a215a870962a7685865c49c3 &
+repo "$DBX_WORK/src/libyuv" https://chromium.googlesource.com/libyuv/libyuv \
+    3cd1e08fbb06dba5658f0d69a56eddbaddcbf627 3cd1e08fbb06dba5658f0d69a56eddbaddcbf627 &
+repo "$DBX_WORK/src/libjpeg-turbo" https://github.com/libjpeg-turbo/libjpeg-turbo.git \
+    $T/3.1.2 4e151a4ad91001b3aa8c2ece2205c15f487ce320 &
 fail=0; for j in $(jobs -p); do wait "$j" || fail=1; done
 [ $fail = 0 ] || { echo "a download failed" >&2; exit 1; }
 
@@ -39,9 +43,18 @@ fail=0; for j in $(jobs -p); do wait "$j" || fail=1; done
     python3 -m venv "$DBX_WORK/venv"
     "$DBX_WORK/venv/bin/pip" install -q meson==1.13.1 ninja==1.13.2 Mako==1.4.3 PyYAML==6.0.5 packaging==26.4
 }
-if [ ! -d "$DBX_WORK/rootfs/system" ]; then
-    c=$(docker create "$BASE_IMAGE"); mkdir -p "$DBX_WORK/rootfs"
-    docker export "$c" | sudo tar x -C "$DBX_WORK/rootfs"
+if [ ! -d "$ROOTFS/system" ]; then
+    c=$(docker create --platform "$PLATFORM" "$BASE_IMAGE"); mkdir -p "$ROOTFS"
+    docker export "$c" | sudo tar x -C "$ROOTFS"
     docker rm "$c" >/dev/null
+fi
+if [ -n "$CROSS" ] && [ ! -d "$SYSROOT/usr/include/SDL2" ]; then
+    d=$DBX_WORK/debs$suffix
+    # Only downloads and unpacks; none of the packages' programs run.
+    sudo debootstrap --foreign --variant=minbase --arch="$DBX_ARCH" --components=main,universe \
+        --include=libc6-dev,libgcc-11-dev,libsdl2-dev,libpulse-dev,libvulkan-dev,libturbojpeg0-dev,libyuv-dev,libepoxy-dev,libgbm-dev,libdrm-dev,libegl-dev \
+        jammy "$d" http://ports.ubuntu.com/ubuntu-ports
+    mkdir -p "$SYSROOT"
+    for p in "$d"/var/cache/apt/archives/*.deb; do dpkg -x "$p" "$SYSROOT"; done
 fi
 echo "sources are in $DBX_WORK"

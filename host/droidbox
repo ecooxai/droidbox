@@ -19,7 +19,7 @@ Settings (environment):
   ADB_PORT             adb listens on 127.0.0.1 at this port, 5555
   DROIDBOX_DATA        Android's data, ~/.local/share/droidbox/data
   DROIDBOX_RUN         sockets and logs, $XDG_RUNTIME_DIR/droidbox
-  DROIDBOX_IMAGE       container image, droidbox:release
+  DROIDBOX_IMAGE       container image, droidbox:release (droidbox-arm64:release)
   DROIDBOX_CAMERA      use only this camera, for example /dev/video2
   PULSE_SINK, PULSE_SOURCE   sound devices, the system's defaults
 
@@ -28,7 +28,8 @@ U
 }
 
 NAME=${DROIDBOX_NAME:-droidbox}
-IMAGE=${DROIDBOX_IMAGE:-droidbox:release}
+case $(uname -m) in aarch64) IMAGE=droidbox-arm64:release ;; *) IMAGE=droidbox:release ;; esac
+IMAGE=${DROIDBOX_IMAGE:-$IMAGE}
 DATA=${DROIDBOX_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/droidbox/data}
 RUN=${DROIDBOX_RUN:-${XDG_RUNTIME_DIR:-$HOME/.cache}/droidbox}
 WIDTH=${WIDTH:-1280}; HEIGHT=${HEIGHT:-720}; DPI=${DPI:-160}; GPU=${GPU:-auto}; ADB_PORT=${ADB_PORT:-5555}
@@ -78,7 +79,7 @@ host_gpu() {
     # Apps run under their own user ids, so the sockets must be open to all of them.
     ( umask 0
       service gpu "$HERE/bin/droidbox-gpu" "$RUN"
-      export LD_LIBRARY_PATH=$HERE/lib/x86_64-linux-gnu VKR_DEBUG=host_ptr
+      export LD_LIBRARY_PATH=$HERE/lib/$(uname -m)-linux-gnu VKR_DEBUG=host_ptr
       export RENDER_SERVER_EXEC_PATH=$HERE/libexec/virgl_render_server
       service venus "$HERE/bin/virgl_test_server" --venus --multi-clients --no-fork --no-virgl \
           --socket-path "$RUN/venus.sock" )

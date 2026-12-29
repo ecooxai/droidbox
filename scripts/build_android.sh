@@ -17,7 +17,7 @@ echo "built droidbox-enter"
 image=$DBX_IMAGE:${DBX_TAG:-dev}
 o=$DBX_WORK/android/$DBX_ARCH
 "$DBX_REPO/scripts/build_guest.sh" >/dev/null
-c=$(docker create "$image" x); trap 'docker rm "$c" >/dev/null' EXIT
+c=$(docker create --platform "$PLATFORM" "$image" x); trap 'docker rm "$c" >/dev/null' EXIT
 t=$(mktemp -d "$DBX_WORK/root.XXXXXX")
 trap 'docker rm "$c" >/dev/null; sudo rm -rf "$t"' EXIT
 docker export "$c" | python3 "$DBX_REPO/scripts/android_root.py" "$OUT/vendor/lib64/libdroidbox_netd.so" |

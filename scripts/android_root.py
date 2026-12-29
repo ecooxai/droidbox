@@ -36,7 +36,10 @@ def init(elf):
     """Setting selinux.restorecon_recursive starts a relabelling thread, which sets it again when done; that is only
     stored if it comes from process 1. Here it would go on for ever, and storage never be unlocked. SELinux is off in
     the guest, so there is nothing to relabel: always store it."""
-    return patch(elf, {X86: (rb"\x66\x0f\x38\x17\xc0\x0f\x85....\x41\x83\x3e\x01(\x0f\x84)....", b"\x90\xe9")})
+    return patch(elf, {X86: (rb"\x66\x0f\x38\x17\xc0\x0f\x85....\x41\x83\x3e\x01(\x0f\x84)....", b"\x90\xe9"),
+                       # orr, cbnz, ldr, [cmp w8, #1 -> cmp wzr, wzr], b.eq
+                       ARM: (rb"\x28\x01\x08\xaa...\xb5\xc8\x02\x40\xb9(\x1f\x05\x00\x71)...\x54",
+                             bytes.fromhex("ff031f6b"))})
 
 
 def init_rc(text):

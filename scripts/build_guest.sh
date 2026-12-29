@@ -3,7 +3,6 @@
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
 CC=${CC:-clang-15}
-ROOTFS=$DBX_WORK/rootfs
 case $DBX_ARCH in x86_64) ASM=asm-x86 ;; arm64) ASM=asm-arm64 ;; *) echo "unknown arch" >&2; exit 1 ;; esac
 TRIPLE=${DBX_ARCH/arm64/aarch64}-linux-android34
 mkdir -p "$OUT/stubs" "$OUT/vendor/lib64/hw"
@@ -41,7 +40,7 @@ camera() {
     local crt=$AOSP/bionic/libc/arch-common/bionic o=$OUT/obj
     mkdir -p "$o"
     "$CC" "${CFLAGS[@]}" -w -I"$AOSP/bionic/libc" -I"$AOSP/bionic/libc/private" -c "$crt/crtbegin.c" -o "$o/crtbegin.o"
-    "$CC" "${CFLAGS[@]}" -w -c "$crt/crtend.S" -o "$o/crtend.o"
+    "$CC" "${CFLAGS[@]}" -w -I"$AOSP/bionic/libc" -c "$crt/crtend.S" -o "$o/crtend.o"
     "$CC" "${CFLAGS[@]}" -w -isystem "$AOSP/system_media/camera/include" -isystem "$AOSP/system_media/private/camera/include" \
         -c "$AOSP/system_media/camera/src/camera_metadata.c" -o "$o/camera_metadata.o"
     program droidbox-camera -isystem "$AOSP/system_media/camera/include" \
