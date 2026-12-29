@@ -1,0 +1,1 @@
+/* The NDK declares these functions itself */

@@ -15,6 +15,11 @@ for a in "${@:-$DBX_ARCH}"; do
     done
     [ "$a" != arm64 ] || "$NDK/clang" --target=aarch64-linux-android30 -std=gnu11 -O2 -s -Wall -Wextra -Werror -shared -fPIC -Wl,-z,undefs \
         -Wl,-soname,libdroidbox_media.so "$DBX_REPO/rootless/guest/media_fit.c" -ldl -o "$o/libdroidbox_media.so"
+    hal=("$NDK/clang" --target="${a/arm64/aarch64}-linux-android30" -std=gnu11 -O2 -fPIC -fvisibility=hidden -I"$DBX_REPO/guest/include")
+    for i in hardware_libhardware/include_all system_core/lib{cutils,system}/include system_logging/liblog/include system_media/{,private/}camera/include; do hal+=(-isystem "$AOSP/$i"); done
+    "${hal[@]}" -w -c "$AOSP/system_media/camera/src/camera_metadata.c" -o "$o/camera_metadata.o"
+    "${hal[@]}" -s -Wall -Wextra -Werror -shared -Wl,-z,defs -Wl,-soname,camera.droidbox.so "$DBX_REPO"/{rootless/guest/camera/hal3.c,guest/camera/characteristics.c} \
+        "$o/camera_metadata.o" -llog -ldl -o "$o/camera.droidbox.so"
     echo "built $o/engine and services"
 done
 # The part in Android's system server, compiled against stubs of what the SDK does not show

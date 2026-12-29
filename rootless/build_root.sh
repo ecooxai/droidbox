@@ -14,6 +14,7 @@ c=$(docker create --platform "$PLATFORM" "$IMAGE" x); trap 'docker rm "$c" >/dev
 docker export "$c" | tar -x -C "$R" --no-same-owner --exclude=.dockerenv
 chmod -R u+rwX "$R"
 [ "$DBX_ARCH" != arm64 ] || "$DBX_REPO/rootless/media64.sh" "$R"
+"$DBX_REPO/rootless/camera.sh" "$R"
 "$DBX_REPO/rootless/prepare.sh" "$R" "$@"
 # The apps of the release: Firefox Nightly and the file manager Material Files. Android does not unpack the libraries of preinstalled apps.
 "$DBX_REPO/scripts/fetch_apps.sh" >/dev/null

@@ -54,8 +54,6 @@ for f in persist.sys.fuse persist.sys.fflag.override.settings_fuse; do
 done
 # Sound at full volume, since the phone has a volume of its own
 sed -i '/^ro\.config\.media_vol_default=/d' "$R/system/build.prop"; echo ro.config.media_vol_default=15 >> "$R/system/build.prop"
-# There is no camera for this version yet: no app that then crashes
-rm -rf "$R/system/product/app/Camera2" "$R/system/product/priv-app/Camera2" "$R/system/app/Camera2" "$R/system/priv-app/Camera2"
 # The engine provides these; programs look whether they are there before they open them
 mkdir -p "$R/dev/binderfs"
 for b in binder hwbinder vndbinder; do : > "$R/dev/binderfs/$b"; ln -sfn "/dev/binderfs/$b" "$R/dev/$b"; done
