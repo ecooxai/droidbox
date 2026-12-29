@@ -529,6 +529,7 @@ static __attribute__((noinline)) long path_call(const struct path_call *c, long 
         }
         long r = dbx_call(c->nr, a[0], a[1], a[2], a[3], a[4], a[5]);
         if (r >= 0 && made) give_file(out, g_id[1], g_id[4]);
+        if (r == -EEXIST && c->nr == __NR_symlinkat && same(g, "/data/user/0")) r = 0; /* zygote made a new /data, or thinks so: mounts do nothing */
         if (!r && c->nr == __NR_newfstatat) stat_owner((char *)a[2], out, 0, follow);
         if (!r && c->nr == __NR_statx) owner((u32 *)(a[4] + 20), *(unsigned short *)(a[4] + 28), out, 0, follow);
         return r;

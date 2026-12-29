@@ -21,10 +21,10 @@ struct proc { u32 next, used, pid, uid, ctx, serial, max_threads, started, reque
 struct thread { u32 next, tid, proc, stack, looper, waiting, seq; struct list todo; };
 struct node { u32 next, used, proc, strong, weak, told_strong, told_weak, wait_strong, wait_weak, flags, queued, async_busy; u64 ptr, cookie; struct list async; };
 struct ref { u32 next, used, proc, node, desc, strong, weak, death, by_desc, by_node; u64 cookie; };
-struct txn { u32 next, from, from_proc, to_proc, to, from_parent, to_parent, code, flags, uid, pid, buf, node, reply, fds; u64 id; };
-struct buf { u32 next, off, size, data, offs, node, extra; };
+struct txn { u32 next, from, from_proc, to_proc, to, from_parent, to_parent, code, flags, uid, pid, buf, node, reply, fds, dead, live; u64 id; };
+struct buf { u32 next, off, size, data, offs, node, extra, async; };
 struct state {
-    u32 magic, lock, free[8], used[8], manager[3], serial;
+    u32 magic, lock, free[8], used[8], manager[3], serial, faults, fault_line;
     u64 id;
     u32 by_desc[HASH], by_node[HASH];
     struct proc procs[PROCS]; struct thread threads[THREADS]; struct node nodes[NODES]; struct ref refs[REFS];
@@ -273,10 +273,13 @@ static void drop_buffer(u32 p, u32 b, u32 count, int received) {
     GIVE(K_BUF, bufs, b);
 }
 static void drop_txn_buffer(u32 p, u32 b) {
-    u32 n = B(b)->node;
+    u32 n = B(b)->node, async = B(b)->async;
     drop_buffer(p, b, B(b)->offs / 8, 1);
     if (!n) return;
+    N(n)->strong--; /* the call held it */
+    if (!async) { check_node(n); return; }
     if (N(n)->async.first) { struct work w = pop(&N(n)->async); to_proc(p, W_TXN, w.arg, 0); } else N(n)->async_busy = 0;
+    check_node(n);
 }
 
 /* --- file descriptors ---------------------------------------------------------------------------------------- */
@@ -320,13 +323,27 @@ static int get_files(int files, u64 id, int *fd) {
 
 /* --- transactions -------------------------------------------------------------------------------------------- */
 
-static void free_txn(u32 x) { GIVE(K_TXN, txns, x); }
+static void free_txn_at(u32 x, int line) {
+    if (!X(x)->live) { /* must not happen; say where */
+        char m[24];
+        number(m, line);
+        CALL(write, 2, "binder: freed twice, line ", 26); CALL(write, 2, m, len(m)); CALL(write, 2, "\n", 1);
+        S->faults++; S->fault_line = line;
+        return;
+    }
+    GIVE(K_TXN, txns, x);
+}
+#define free_txn(x) free_txn_at(x, __LINE__)
 
 /* The one who waits for the answer to X gets an error instead */
 static void fail(u32 x, u32 code) {
     u32 t = X(x)->from;
-    if (t && T(t)->stack == x) { T(t)->stack = X(x)->from_parent; to_thread(t, W_CODE, code, 0); }
+    if (t && T(t)->stack != x) { X(x)->dead = code; X(x)->to = 0; return; } /* busy with a call back: told after that */
+    if (t) { T(t)->stack = X(x)->from_parent; to_thread(t, W_CODE, code, 0); }
     free_txn(x);
+}
+static void tell_failed(void) {
+    for (u32 x; (x = T(g_task)->stack) && X(x)->dead; free_txn(x)) { T(g_task)->stack = X(x)->from_parent; push(&T(g_task)->todo, W_CODE, X(x)->dead, 0); }
 }
 
 /* Changes the objects in new buffer B of process P from what they are for us to what they are for it.
@@ -398,7 +415,7 @@ static void transaction(const struct binder_transaction_data *d, u64 extra, int 
     u32 code = BR_FAILED_REPLY, target = 0, n = 0, p, in = 0;
     if (reply) {
         in = T(g_task)->stack;
-        if (!in || X(in)->to != g_task) goto error;
+        if (!in || X(in)->to != g_task) { in = 0; S->faults++; S->fault_line = __LINE__; goto error; }
         T(g_task)->stack = X(in)->to_parent;
         target = X(in)->from;
         if (!target) { free_txn(in); in = 0; code = BR_DEAD_REPLY; goto error; }
@@ -428,18 +445,19 @@ static void transaction(const struct binder_transaction_data *d, u64 extra, int 
     if (context) { o->extra = o->off + size - 16; memcpy(m + o->extra, g_context, sizeof(g_context)); }
     int fd[64], fds = 0;
     u64 id = ++S->id;
-    if (translate_objects(p, b, d, UP(o->data) + UP(o->offs), fd, &fds) < 0) { free_txn(x); goto error; }
-    if (fds && send_files(p, id, fd, fds)) { drop_buffer(p, b, o->offs / 8, 0); free_txn(x); goto error; }
+    if (translate_objects(p, b, d, UP(o->data) + UP(o->offs), fd, &fds) < 0) { GIVE(K_TXN, txns, x); goto error; }
+    if (fds && send_files(p, id, fd, fds)) { drop_buffer(p, b, o->offs / 8, 0); GIVE(K_TXN, txns, x); goto error; }
     int oneway = !reply && (d->flags & TF_ONE_WAY);
     *X(x) = (struct txn){.from = reply || oneway ? 0 : g_task, .from_proc = g_me, .to_proc = p, .code = d->code, .flags = d->flags, .uid = g_id[1],
-        .pid = oneway || reply ? 0 : P(g_me)->pid, .buf = b, .node = n, .reply = reply, .fds = fds, .id = id};
+        .pid = oneway || reply ? 0 : P(g_me)->pid, .buf = b, .node = n, .reply = reply, .fds = fds, .id = id, .live = 1};
+    if (!reply) { o->node = n; o->async = oneway; N(n)->strong++; }
     push(&T(g_task)->todo, W_CODE, BR_TRANSACTION_COMPLETE, 0);
     if (reply) {
         T(target)->stack = X(in)->from_parent;
         free_txn(in);
         to_thread(target, W_TXN, x, 0);
+        tell_failed();
     } else if (oneway) {
-        o->node = n;
         if (N(n)->async_busy) push(&N(n)->async, W_TXN, x, 0); else { N(n)->async_busy = 1; to_proc(p, W_TXN, x, 0); }
     } else {
         X(x)->from_parent = T(g_task)->stack;
@@ -450,6 +468,7 @@ static void transaction(const struct binder_transaction_data *d, u64 extra, int 
 error:
     if (in) { fail(in, BR_FAILED_REPLY); }
     push(&T(g_task)->todo, W_CODE, code, 0);
+    if (reply) tell_failed();
 }
 
 static void clear_list(struct list *l) {
@@ -463,7 +482,7 @@ static void end_thread(u32 t) {
     clear_list(&T(t)->todo);
     for (u32 x = T(t)->stack, up; x; x = up) {
         if (X(x)->to == t) { up = X(x)->to_parent; fail(x, BR_DEAD_REPLY); }
-        else { up = X(x)->from_parent; X(x)->from = 0; }
+        else { up = X(x)->from_parent; X(x)->from = 0; if (X(x)->dead) free_txn(x); }
     }
     UNLINK(P(T(t)->proc)->threads, threads, next, t);
     GIVE(K_THREAD, threads, t);
@@ -553,11 +572,13 @@ static int commands(char *c, char *end) {
 /* Fills the guest's read buffer from what there is to do. Returns the bytes used. */
 static size_t answers(char *start, size_t size, int files) {
     char *c = start, *end = start + size;
+    /* as the kernel: only a thread that serves, and had nothing of its own to do, gets what is for the whole process */
+    int serves = T(g_task)->looper && !T(g_task)->stack && !T(g_task)->todo.first;
 #define PUT(v) do { __typeof__(v) v_ = (v); memcpy(c, &v_, sizeof(v_)); c += sizeof(v_); } while (0)
     while (end - c >= 4 + (long)sizeof(struct binder_transaction_data_secctx)) {
         struct thread *t = T(g_task);
         struct list *l = &t->todo;
-        if (!l->first) { if (t->stack) break; l = &P(g_me)->todo; }
+        if (!l->first) { if (!serves) break; l = &P(g_me)->todo; }
         if (!l->first) break;
         struct work w = pop(l);
         switch (w.type) {
@@ -598,7 +619,7 @@ static size_t answers(char *start, size_t size, int files) {
             if (!x->reply) { d.transaction_data.target.ptr = N(x->node)->ptr; d.transaction_data.cookie = N(x->node)->cookie; }
             if (b->extra) { d.secctx = P(g_me)->at + b->extra; PUT((u32)BR_TRANSACTION_SEC_CTX); PUT(d); }
             else { PUT((u32)(x->reply ? BR_REPLY : BR_TRANSACTION)); PUT(d.transaction_data); }
-            if (x->from) { x->to = g_task; x->to_parent = t->stack; t->stack = w.arg; } else free_txn(w.arg);
+            if (!x->reply && !(x->flags & TF_ONE_WAY)) { x->to = g_task; x->to_parent = t->stack; t->stack = w.arg; } else free_txn(w.arg);
             return c - start;
         }
         }

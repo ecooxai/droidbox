@@ -23,6 +23,8 @@ sed -i -E 's/^(ro\.(vendor\.)?product\.cpu\.abilist)=.*/\1=ABI64/; s/^(ro\.(vend
     "$R/system/build.prop" "$R/vendor/build.prop" "$R/vendor/default.prop"
 case $(od -An -tu2 -j18 -N2 "$R/system/bin/init" | tr -d ' ') in 62) abi=x86_64 ;; 183) abi=arm64-v8a ;; *) echo "unknown processor" >&2; exit 1 ;; esac
 sed -i "s/=ABI64\$/=$abi/" "$R/system/build.prop" "$R/vendor/build.prop"
+# Apps seeing only their own data folders needs mounts
+grep -q '^persist.zygote.app_data_isolation=' "$R/system/build.prop" || echo persist.zygote.app_data_isolation=false >> "$R/system/build.prop"
 rc=$R/system/etc/init/hw
 [ -f "$rc/init.zygote64.rc" ] || sed '/^service zygote_secondary/,$d' "$rc/init.zygote64_32.rc" > "$rc/init.zygote64.rc"
 chmod 644 "$rc/init.zygote64.rc" # init skips files that others may write
@@ -53,7 +55,7 @@ for f in "$R"/system/etc/init/*.rc "$rc"/*.rc "$R"/vendor/etc/init/*.rc "$R"/ven
         class=$([ -f "$p" ] && od -An -tu1 -j4 -N1 "$p" | tr -d ' ' || echo 0)
         if [ "$class" = 1 ] || [[ "$off" =~ [[:space:]]"$name"[[:space:]] ]]; then names+=" $name "; fi
     done < <(grep -E '^service ' "$f")
-    [ -n "$names" ] || continue
+    [ -n "$names" ] || grep -q '# by droidbox$' "$f" || continue
     awk -v names="$names" '{ print } $1 == "service" && index(names, " " $2 " ") { print "    disabled # by droidbox" }' \
         <(grep -v '# by droidbox$' "$f") > "$f.new"
     cat "$f.new" > "$f"; rm "$f.new"
