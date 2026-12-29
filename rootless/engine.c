@@ -330,10 +330,10 @@ static const struct path_call g_path_calls[] = {
     {__NR_fchmodat, 0, 1, FOLLOW, 0}, {__NR_utimensat, 0, 1, FLAGS, 3}, {__NR_statx, 0, 1, FLAGS, 2},
     {__NR_statfs, -1, 0, FOLLOW, 0}, {__NR_truncate, -1, 0, FOLLOW, 0}, {__NR_chdir, -1, 0, FOLLOW, 0},
     {__NR_inotify_add_watch, -1, 1, FOLLOW, 0}, {__NR_symlinkat, 1, 2, STAY, 0},
+    {__NR_listxattr, -1, 0, FOLLOW, 0}, {__NR_llistxattr, -1, 0, STAY, 0},
 };
 /* Calls that need a privilege, for things which here simply are as they are */
-static const short g_ignored[] = {__NR_mount, __NR_umount2, __NR_setgroups, __NR_capset, __NR_fchown, __NR_setxattr, __NR_lsetxattr,
-    __NR_fsetxattr, __NR_chroot, __NR_unshare, __NR_setns, __NR_sethostname, __NR_setdomainname, __NR_swapon,
+static const short g_ignored[] = {__NR_mount, __NR_umount2, __NR_setgroups, __NR_capset, __NR_chroot, __NR_unshare, __NR_setns, __NR_sethostname, __NR_setdomainname, __NR_swapon,
     __NR_init_module, __NR_finit_module, __NR_delete_module, __NR_syslog, __NR_settimeofday, __NR_clock_settime, __NR_seccomp};
 /* Tried, and fine if not permitted: priorities and limits */
 static const short g_tried[] = {__NR_setpriority, __NR_prlimit64, __NR_sched_setscheduler, __NR_sched_setparam, __NR_sched_setattr, __NR_ioprio_set,
@@ -343,7 +343,8 @@ static const short g_prctl[] = {PR_CAPBSET_DROP, PR_SET_SECUREBITS, PR_CAP_AMBIE
 static const short g_other[] = {__NR_fchownat, __NR_readlinkat, __NR_getcwd, __NR_execve, __NR_execveat, __NR_renameat, __NR_renameat2,
     __NR_linkat, __NR_fstat, __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid, __NR_getresuid, __NR_getresgid, __NR_setuid,
     __NR_setgid, __NR_setreuid, __NR_setregid, __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid, __NR_capget, __NR_bind,
-    __NR_connect, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr, __NR_rt_sigaction, __NR_rt_sigprocmask, __NR_reboot, __NR_getsockname, __NR_getpeername};
+    __NR_connect, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr, __NR_rt_sigaction, __NR_rt_sigprocmask, __NR_reboot, __NR_getsockname, __NR_getpeername,
+    __NR_timerfd_create, __NR_fchown, __NR_setxattr, __NR_lsetxattr, __NR_fsetxattr};
 
 struct k_sigaction { void *handler; unsigned long flags; void *restorer; unsigned long mask; };
 
@@ -408,8 +409,45 @@ static void set_ids(unsigned *id, long r, long e, long s) {
     if ((int)e != -1) id[1] = e;
     if ((int)s != -1) id[2] = s;
 }
-static void owner(unsigned *uid_gid) { /* files of the app are root's for the guest */
-    for (int i = 0; i < 2; i++) if (uid_gid[i] == g_host_uid) uid_gid[i] = 0;
+/* All files belong to the app. Whom the guest gave them to is written beside them; without that they are root's. */
+#define OWNER "user.droidbox.owner"
+static void self_fd(char *p, int fd) { memcpy(p, "/proc/self/fd/", 14); number(p + 14, (unsigned)fd); }
+static void owner(u32 *uid_gid, u32 mode, const char *path, int fd, int follow) {
+    u32 o[2] = {0, 0};
+    if (uid_gid[0] != g_host_uid) return;
+    if ((mode & 0170000) == 0100000 || (mode & 0170000) == 0040000) {
+        long n = path ? dbx_call(follow ? __NR_getxattr : __NR_lgetxattr, (long)path, (long)OWNER, (long)o, sizeof(o), 0, 0)
+                      : CALL(fgetxattr, fd, OWNER, o, sizeof(o));
+        if (n != sizeof(o)) o[0] = o[1] = 0;
+    }
+    uid_gid[0] = o[0];
+    uid_gid[1] = o[1];
+}
+static void stat_owner(char *st, const char *path, int fd, int follow) {
+    owner((u32 *)(st + offsetof(struct stat, st_uid)), *(u32 *)(st + offsetof(struct stat, st_mode)), path, fd, follow);
+}
+static long give_file(const char *path, u32 uid, u32 gid) {
+    u32 o[2] = {0, 0};
+    if (CALL(lgetxattr, path, OWNER, o, sizeof(o)) != sizeof(o)) o[0] = o[1] = 0;
+    if (uid == o[0] && gid == o[1]) return 0;
+    if (uid != -1u) o[0] = uid;
+    if (gid != -1u) o[1] = gid;
+    CALL(lsetxattr, path, OWNER, o, sizeof(o), 0); /* links, devices and sockets cannot have one: then it stays root's */
+    return 0;
+}
+static __attribute__((noinline)) long give_path(long *a) {
+    char out[PATH];
+    if (!*(char *)a[1] && (a[4] & AT_EMPTY_PATH)) self_fd(out, a[0]);
+    else { int bad = translate(a[0], (char *)a[1], a[4] & AT_SYMLINK_NOFOLLOW ? NOFOLLOW : 0, out, NULL); if (bad) return bad; }
+    long there = CALL(faccessat, AT_FDCWD, out, 0);
+    return there == -ENOENT ? there : give_file(out, a[2], a[3]);
+}
+/* The guest's own attributes are kept; those of the system (SELinux, capabilities) are not possible here */
+static __attribute__((noinline)) long attribute_call(long nr, long *a, int by_fd, int stay, long without) {
+    char out[PATH];
+    if (!starts((char *)a[1], "user.")) return without;
+    if (!by_fd) { int bad = translate(AT_FDCWD, (char *)a[0], stay ? NOFOLLOW : 0, out, NULL); if (bad) return bad; a[0] = (long)out; }
+    return dbx_call(nr, a[0], a[1], a[2], a[3], a[4], 0);
 }
 
 /* A Unix socket's name in the file system */
@@ -481,12 +519,23 @@ static __attribute__((noinline)) long path_call(const struct path_call *c, long 
         a[(int)c->path] = (long)out;
         if (c->dir >= 0) a[(int)c->dir] = AT_FDCWD;
         if (c->nr == __NR_mknodat && ((a[2] & 0170000) == 0020000 || (a[2] & 0170000) == 0060000)) a[2] = 0100000 | (a[2] & 0777), a[3] = 0;
+        int made = g_id[1] && (c->nr == __NR_mkdirat || (c->nr == __NR_openat && (flags & O_CREAT))) && starts(g, "/data/") &&
+                   CALL(faccessat, AT_FDCWD, out, 0) == -ENOENT;
+        if (c->nr == __NR_openat && same(g, "/proc/pressure/memory")) { /* apps may not watch it: a pipe that stays silent */
+            memcpy(out, g_root, g_root_len);
+            memcpy(out + g_root_len, "/dev/.pressure", 15);
+            CALL(mknodat, AT_FDCWD, out, 0010600, 0);
+            a[2] = O_RDWR | (flags & O_CLOEXEC);
+        }
         long r = dbx_call(c->nr, a[0], a[1], a[2], a[3], a[4], a[5]);
-        if (!r && c->nr == __NR_newfstatat) owner((unsigned *)(a[2] + offsetof(struct stat, st_uid)));
+        if (r >= 0 && made) give_file(out, g_id[1], g_id[4]);
+        if (!r && c->nr == __NR_newfstatat) stat_owner((char *)a[2], out, 0, follow);
+        if (!r && c->nr == __NR_statx) owner((u32 *)(a[4] + 20), *(unsigned short *)(a[4] + 28), out, 0, follow);
         return r;
     }
     long r = dbx_call(c->nr, a[0], a[1], a[2], a[3], a[4], a[5]);
-    if (!r && c->nr == __NR_newfstatat) owner((unsigned *)(a[2] + offsetof(struct stat, st_uid)));
+    if (!r && c->nr == __NR_newfstatat) stat_owner((char *)a[2], NULL, a[0], 0);
+    if (!r && c->nr == __NR_statx) owner((u32 *)(a[4] + 20), *(unsigned short *)(a[4] + 28), NULL, a[0], 0);
     return r;
 }
 
@@ -520,10 +569,16 @@ static long handle(long nr, long *a, ucontext_t *uc) {
     }
     case __NR_fstat: {
         long r = CALL(fstat, a[0], a[1]);
-        if (!r) owner((unsigned *)(a[1] + offsetof(struct stat, st_uid)));
+        if (!r) stat_owner((char *)a[1], NULL, a[0], 0);
         return r;
     }
-    case __NR_fchownat: return 0;
+    case __NR_fchownat: return give_path(a);
+    case __NR_fchown: { u32 o[2] = {0, 0}; long n = CALL(fgetxattr, a[0], OWNER, o, sizeof(o));
+        if (n != sizeof(o)) o[0] = o[1] = 0;
+        if ((int)a[1] != -1) o[0] = a[1];
+        if ((int)a[2] != -1) o[1] = a[2];
+        CALL(fsetxattr, a[0], OWNER, o, sizeof(o), 0);
+        return 0; }
     case __NR_reboot: /* first only turns ctrl-alt-del off */
         if (a[2]) CALL(exit_group, 0);
         return 0;
@@ -562,10 +617,13 @@ static long handle(long nr, long *a, ucontext_t *uc) {
     case __NR_setresgid: set_ids(g_id + 3, a[0], a[1], a[2]); tell_ids(); return 0;
     case __NR_setfsuid: return g_id[1];
     case __NR_setfsgid: return g_id[4];
-    case __NR_capget: /* everything, for the guest's root */
-        if (a[1]) { unsigned v = g_id[1] ? 0 : -1u, *d = (void *)a[1]; for (int i = 0; i < 6; i++) d[i] = v; }
+    case __NR_capget: /* everything, for the guest's root and its system server, which checks that it may block suspend */
+        if (a[1]) { unsigned v = g_id[1] && g_id[1] != 1000 ? 0 : -1u, *d = (void *)a[1]; for (int i = 0; i < 6; i++) d[i] = v; }
         return 0;
-    case __NR_getxattr: case __NR_lgetxattr: case __NR_fgetxattr: return -ENODATA;
+    case __NR_timerfd_create: /* clocks that wake the phone need a privilege: the same ones without that */
+        return dbx_call(nr, a[0] == CLOCK_BOOTTIME_ALARM ? CLOCK_BOOTTIME : a[0] == CLOCK_REALTIME_ALARM ? CLOCK_REALTIME : a[0], a[1], 0, 0, 0, 0);
+    case __NR_getxattr: case __NR_lgetxattr: case __NR_fgetxattr: return attribute_call(nr, a, nr == __NR_fgetxattr, nr == __NR_lgetxattr, -ENODATA);
+    case __NR_setxattr: case __NR_lsetxattr: case __NR_fsetxattr: return attribute_call(nr, a, nr == __NR_fsetxattr, nr == __NR_lsetxattr, 0);
     }
     return -ENOSYS; /* what the phone does not let apps do */
 }
@@ -580,7 +638,7 @@ static void on_call(int sig, siginfo_t *si, void *context) {
 
 /* Once per guest; it stays through fork and exec. */
 static void install_filter(void) {
-    static struct sock_filter f[240];
+    static struct sock_filter f[320];
     unsigned n = 0;
     unsigned long ip = (unsigned long)dbx_after_call;
 #define ADD(...) f[n++] = (struct sock_filter)__VA_ARGS__

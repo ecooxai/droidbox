@@ -1,5 +1,6 @@
 #!/bin/bash
 # Makes an unpacked Android 11 root ready for the no-root engine. usage: rootless/prepare.sh ROOT
+# Takes the guest's own programs from where rootless/build.sh put them.
 set -euo pipefail
 R=${1:?usage: prepare.sh ROOT}
 [ -x "$R/system/bin/init" ] || { echo "$R is not an Android root" >&2; exit 1; }
@@ -40,8 +41,9 @@ for b in binder hwbinder vndbinder; do : > "$R/dev/binderfs/$b"; ln -sfn "/dev/b
 # init would show the linker's settings through a bind mount, which there is none of: write them where they are looked for
 rm -rf "$R"/linkerconfig/*
 sed -i -E 's#(linkerconfig --target) /linkerconfig/bootstrap$#\1 /linkerconfig#; s#^( *chmod 644) /linkerconfig/bootstrap/#\1 /linkerconfig/#; s#^( *copy) /linkerconfig/bootstrap/#\1 /linkerconfig/#; /mount none .*linkerconfig/d' "$rc/init.rc"
+cp "${DBX_WORK:-$HOME/droidbox-work}/rootless/${abi/arm64-v8a/arm64}/audio_service" "$R/vendor/bin/hw/android.hardware.audio.service"
 # Services that cannot work here are not started: 32-bit ones, and those for hardware, kernel events and the phone network
-off=" ueventd wificond vendor.wifi_hal_legacy vendor.ril-daemon vendor.sensors-hal-2-1-mock lmkd traced traced_probes traced_perf heapprofd usbd
+off=" ueventd wificond vendor.wifi_hal_legacy vendor.ril-daemon vendor.sensors-hal-2-1-mock traced traced_probes traced_perf heapprofd usbd
  vendor.bluetooth-1-1 vendor.gnss-2-1 vendor.power.stats-hal-1-0-mock iorapd mdnsd incidentd storaged "
 for f in "$R"/system/etc/init/*.rc "$rc"/*.rc "$R"/vendor/etc/init/*.rc "$R"/vendor/etc/init/hw/*.rc "$R"/system/apex/*/etc/*.rc; do
     [ -f "$f" ] || continue
@@ -56,9 +58,11 @@ for f in "$R"/system/etc/init/*.rc "$rc"/*.rc "$R"/vendor/etc/init/*.rc "$R"/ven
         <(grep -v '# by droidbox$' "$f") > "$f.new"
     cat "$f.new" > "$f"; rm "$f.new"
 done
+# Others wait for what is declared here and does not come
+rm -f "$R"/vendor/etc/vintf/manifest/android.hardware.{sensors,gnss,wifi,power.stats}@*.xml
 # netd talks to these through a pipe and gives up without an answer; the phone has its own firewall
 for t in iptables-restore ip6tables-restore; do
     rm -f "$R/system/bin/$t"
-    printf '%s\n' '#!/system/bin/sh' 'while read -r l; do case $l in "#PING") echo PING ;; esac; done' > "$R/system/bin/$t"
+    printf "%s\n" "#!/system/bin/sh" 'while read -r l; do case $l in "#PING") echo "$l" ;; esac; done' > "$R/system/bin/$t"
     chmod 755 "$R/system/bin/$t"
 done

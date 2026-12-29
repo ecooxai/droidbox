@@ -9,5 +9,7 @@ for a in "${@:-$DBX_ARCH}"; do
     "$NDK/clang" $atomics --target="${a/arm64/aarch64}-linux-android24" -std=gnu11 -O2 -g -Wall -Wextra -Werror -Wno-gnu-zero-variadic-macro-arguments \
         -ffreestanding -fno-builtin -fno-stack-protector -mno-implicit-float -fno-pic -fno-pie -mcmodel=large -static -nostdlib -Wl,--image-base=0x1000000000 \
         -Wl,-z,max-page-size=16384 "$DBX_REPO/rootless/engine.c" -o "$o/engine"
-    echo "built $o/engine"
+    "$NDK/clang" --target="${a/arm64/aarch64}-linux-android30" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-parentheses \
+        "$DBX_REPO/rootless/guest/audio_service.c" -o "$o/audio_service"
+    echo "built $o/engine, audio_service"
 done
