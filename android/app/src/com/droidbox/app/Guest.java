@@ -15,6 +15,8 @@ import java.nio.file.Files;
 final class Guest {
     interface Progress { void at(int percent); }
 
+    final boolean asksRoot = true;
+
     final File files, run, image, script, log;
     private final Context context;
     private static boolean serving;
@@ -38,6 +40,17 @@ final class Guest {
         run.setReadable(true, false);
         Native.start(run.getPath());
     }
+
+    /** What to say when it did not start. */
+    String refusal() {
+        return "droidbox needs root to run Android, and this phone did not give it.\n\n"
+                + "On a phone that is rooted, allow droidbox in the root manager and open it again.\n\n"
+                + "With a computer, on an emulator or a phone with a debuggable system:\n\n"
+                + "adb root\nadb shell sh " + script;
+    }
+
+    /** Whether Android may end the guest's processes for being too many: not those of root. */
+    boolean limited() { return false; }
 
     private String version() throws IOException {
         try {

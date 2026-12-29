@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -28,6 +29,10 @@ static int g_display = -1;
 static unsigned g_connection; /* counts them, so that a late answer does not go to the next one */
 static AHardwareBuffer *g_slot[DBX_PHONE_SLOTS];
 static struct dbx_phone_frame g_last;
+/* A guest that draws on the CPU sends shared memory: then this holds the last picture, and there is no g_layer */
+static struct pixels { ino_t file; size_t size; const char *at; unsigned used; } g_map[4];
+static const struct pixels *g_pixels;
+static struct dbx_frame g_frame;
 static int g_turn; /* how the guest turned its screen, quarter turns as Android's Surface.ROTATION_*; its pictures are not turned */
 static JavaVM *g_vm;
 static jclass g_native;
@@ -87,8 +92,60 @@ static float upright(int *w, int *h) {
     return x < y ? x : y;
 }
 
+static void need_layer(void) {
+    if (g_layer || !g_window || !(g_layer = ASurfaceControl_createFromWindow(g_window, "droidbox"))) return;
+    ASurfaceTransaction *t = ASurfaceTransaction_create();
+    ASurfaceTransaction_setVisibility(t, g_layer, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+    ASurfaceTransaction_setBufferTransparency(t, g_layer, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+}
+
+/* Needs the lock: copies the last picture into the window, which waits when the phone's screen is slower. */
+static int show_pixels(void) {
+    static const int32_t back[] = {ANATIVEWINDOW_TRANSFORM_IDENTITY, ANATIVEWINDOW_TRANSFORM_ROTATE_270,
+                                   ANATIVEWINDOW_TRANSFORM_ROTATE_180, ANATIVEWINDOW_TRANSFORM_ROTATE_90};
+    ANativeWindow_Buffer b;
+    if (!g_window || !g_pixels || ANativeWindow_setBuffersGeometry(g_window, g_frame.width, g_frame.height, WINDOW_FORMAT_RGBX_8888)) return -1;
+    ANativeWindow_setBuffersTransform(g_window, back[g_turn]);
+    if (ANativeWindow_lock(g_window, &b, NULL)) return -1;
+    size_t to = b.stride * 4, line = g_frame.width * 4;
+    if (to == g_frame.byte_stride) memcpy(b.bits, g_pixels->at, (size_t)g_frame.byte_stride * (g_frame.height - 1) + line);
+    else for (uint32_t y = 0; y < g_frame.height; y++) memcpy((char *)b.bits + y * to, g_pixels->at + (size_t)y * g_frame.byte_stride, line);
+    return ANativeWindow_unlockAndPost(g_window);
+}
+
+/* Needs the lock; takes FD. The guest draws into the same few buffers in turn, so that they stay mapped. */
+static int take_pixels(const struct dbx_frame *f, int fd) {
+    struct stat s;
+    int bad = f->format != 1 && f->format != 2, i = 0, oldest = 0;
+    if (bad || fstat(fd, &s) || !f->width || !f->height || f->width > 16384 || f->height > 16384 || f->byte_stride < f->width * 4 ||
+        f->byte_stride > 1 << 20 || (uint64_t)s.st_size < (uint64_t)f->byte_stride * f->height) { close(fd); return -1; }
+    static unsigned used;
+    while (i < 4 && !(g_map[i].at && g_map[i].file == s.st_ino && g_map[i].size == (size_t)s.st_size)) {
+        if (g_map[i].used < g_map[oldest].used) oldest = i;
+        i++;
+    }
+    if (i == 4) {
+        i = oldest;
+        if (g_map[i].at) munmap((void *)g_map[i].at, g_map[i].size);
+        void *m = mmap(NULL, s.st_size, PROT_READ, MAP_SHARED, fd, 0);
+        g_map[i] = (struct pixels){s.st_ino, s.st_size, m == MAP_FAILED ? NULL : m, 0};
+    }
+    close(fd);
+    g_map[i].used = ++used;
+    if (!g_map[i].at) return -1;
+    g_pixels = &g_map[i];
+    g_frame = *f;
+    g_last.width = f->width;
+    g_last.height = f->height;
+    return 0;
+}
+
 /* Needs the lock; takes the fence. F is, or is about to be, g_last. */
 static int show(const struct dbx_phone_frame *f, int fence, int tell) {
+    if (g_pixels) return show_pixels();
+    need_layer();
     if (!g_layer || !f->width || !g_slot[f->slot]) return -1;
     ASurfaceTransaction *t = ASurfaceTransaction_create();
     ASurfaceTransaction_setBuffer(t, g_layer, g_slot[f->slot], fence);
@@ -104,7 +161,9 @@ static int show(const struct dbx_phone_frame *f, int fence, int tell) {
     if (tell) {
         struct shown *c = malloc(sizeof(*c));
         *c = (struct shown){g_connection, f->sequence, g_layer};
+#if __ANDROID_API__ >= 31 /* the app that needs no root also runs on 11, and has guests that send shared memory */
         ASurfaceControl_acquire(g_layer);
+#endif
         ASurfaceTransaction_setOnComplete(t, c, on_shown);
     }
     ASurfaceTransaction_apply(t);
@@ -114,14 +173,24 @@ static int show(const struct dbx_phone_frame *f, int fence, int tell) {
 
 static void picture(int s) {
     for (;;) {
-        struct dbx_phone_frame f;
-        struct iovec io = {&f, sizeof(f)};
+        union { struct dbx_phone_frame f; struct dbx_frame pixels; } in;
+        struct iovec io = {&in, sizeof(in)};
         union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } u;
         struct msghdr m = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof(u.buf)};
         ssize_t n = TEMP_FAILURE_RETRY(recvmsg(s, &m, MSG_CMSG_CLOEXEC));
         int fence = -1;
         struct cmsghdr *h = n > 0 ? CMSG_FIRSTHDR(&m) : NULL;
         if (h && h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS) memcpy(&fence, CMSG_DATA(h), sizeof(int));
+        if (n == (ssize_t)sizeof(in.pixels) && in.pixels.magic == DBX_DISPLAY_MAGIC && fence >= 0) {
+            pthread_mutex_lock(&g_lock);
+            int hidden = take_pixels(&in.pixels, fence) || show_pixels();
+            unsigned connection = g_connection;
+            pthread_mutex_unlock(&g_lock);
+            if (hidden) usleep(16000);
+            answer(connection, in.pixels.sequence);
+            continue;
+        }
+        struct dbx_phone_frame f = in.f;
         AHardwareBuffer *b = NULL;
         int fine = n == (ssize_t)sizeof(f) && f.magic == DBX_PHONE_MAGIC && f.slot < DBX_PHONE_SLOTS && f.width &&
                    f.height && f.width <= 16384 && f.height <= 16384;
@@ -169,6 +238,11 @@ static void *display_thread(void *arg) {
             if (g_slot[i]) AHardwareBuffer_release(g_slot[i]);
             g_slot[i] = NULL;
         }
+        g_pixels = NULL;
+        for (int i = 0; i < 4; i++) {
+            if (g_map[i].at) munmap((void *)g_map[i].at, g_map[i].size);
+            g_map[i] = (struct pixels){0};
+        }
         pthread_mutex_unlock(&g_lock);
         close(s);
     }
@@ -183,14 +257,7 @@ static void set_surface(ANativeWindow *w, int width, int height) {
     g_window = w;
     g_width = width;
     g_height = height;
-    if (w && (g_layer = ASurfaceControl_createFromWindow(w, "droidbox"))) {
-        ASurfaceTransaction *t = ASurfaceTransaction_create();
-        ASurfaceTransaction_setVisibility(t, g_layer, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
-        ASurfaceTransaction_setBufferTransparency(t, g_layer, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
-        ASurfaceTransaction_apply(t);
-        ASurfaceTransaction_delete(t);
-        show(&g_last, -1, 0);
-    }
+    if (w) show(&g_last, -1, 0);
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -275,8 +342,13 @@ JAVA(void, touch)(JNIEnv *env, jclass c, jint action, jint id, jfloat x, jfloat 
     pthread_mutex_lock(&g_lock);
     int w, h;
     float k = upright(&w, &h);
-    x = (x - (g_width - w * k) / 2) / k;
-    y = (y - (g_height - h * k) / 2) / k;
+    if (g_pixels) { /* they fill the window */
+        x = x * w / g_width;
+        y = y * h / g_height;
+    } else {
+        x = (x - (g_width - w * k) / 2) / k;
+        y = (y - (g_height - h * k) / 2) / k;
+    }
     pthread_mutex_unlock(&g_lock);
     if (!w) return;
     x = x < 0 ? 0 : x > w - 1 ? w - 1 : x;

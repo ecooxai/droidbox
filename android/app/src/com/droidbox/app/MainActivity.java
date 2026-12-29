@@ -2,13 +2,17 @@ package com.droidbox.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.Rect;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -34,7 +38,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private volatile boolean working; // the thread that installs and starts
     private volatile String message;  // from it
     private boolean wasRunning;
-    private volatile boolean refused; // no root
+    private volatile boolean refused; // it did not start
+    private boolean settingsOpen;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -56,17 +61,51 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         WindowManager.LayoutParams p = getWindow().getAttributes();
         p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         getWindow().setAttributes(p);
-        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, () -> {
-            if (Native.state() == Native.SHOWN) press(KeyEvent.KEYCODE_BACK);
-            else finish();
-        });
+        if (Build.VERSION.SDK_INT >= 33)
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::onBackPressed);
         requestPermissions(new String[] {Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO,
                 Manifest.permission.POST_NOTIFICATIONS}, 1);
-        begin();
+        if (guest.limited()) explainLimit();
+        else begin();
+    }
+
+    @Override public void onBackPressed() {
+        if (Native.state() == Native.SHOWN) press(KeyEvent.KEYCODE_BACK);
+        else finish();
+    }
+
+    private void explainLimit() {
+        message = "";
+        String how = Build.VERSION.SDK_INT >= 34
+                ? "In the phone's developer options, turn on “Disable child process restrictions”, then come back.\n\n"
+                  + "Developer options appear after you touch the build number in “About phone” seven times."
+                : "This version of Android has no switch for that. With a computer:\n\n"
+                  + "adb shell settings put global settings_enable_monitor_phantom_procs false";
+        new AlertDialog.Builder(this).setTitle("One setting first")
+                .setMessage("Android inside droidbox is about 60 processes. The phone ends processes of apps when there are more than 32, "
+                        + "and Android would stop in the middle of something.\n\n" + how)
+                .setCancelable(false)
+                .setPositiveButton("Open settings", (d, w) -> {
+                    settingsOpen = true;
+                    try {
+                        startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+                    } catch (ActivityNotFoundException e) {
+                        startActivity(new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS)); // where the build number is
+                    }
+                })
+                .setNegativeButton("Start anyway", (d, w) -> begin()).show();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (!settingsOpen) return;
+        settingsOpen = false;
+        if (guest.limited()) explainLimit();
+        else begin();
     }
 
     @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
-        if (!refused) GuestService.run(this); // now with what the user allowed
+        if (!refused && message != null && !message.isEmpty()) GuestService.run(this); // now with what the user allowed
     }
 
     @Override public void onWindowFocusChanged(boolean has) {
@@ -90,14 +129,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             try {
                 guest.install(percent -> message = "Android is being unpacked: " + percent + " %");
                 guest.writeScript(width, height, dpi, fps);
-                message = "Android is starting…\n\nIf you are asked, allow root for droidbox.";
+                message = "Android is starting…" + (guest.asksRoot ? "\n\nIf you are asked, allow root for droidbox." : "");
                 if (Native.state() == 0 && !guest.start()) {
                     refused = true;
                     stopService(new Intent(this, GuestService.class));
-                    message = "droidbox needs root to run Android, and this phone did not give it.\n\n"
-                            + "On a phone that is rooted, allow droidbox in the root manager and open it again.\n\n"
-                            + "With a computer, on an emulator or a phone with a debuggable system:\n\n"
-                            + "adb root\nadb shell sh " + guest.script;
+                    message = guest.refusal() + log();
                 }
             } catch (IOException e) {
                 message = "Android could not be unpacked:\n" + e.getMessage();
@@ -122,7 +158,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     text.setClickable(true);
                 }
             }
-            if (state != 0) wasRunning = true;
+            if (state != 0) {
+                wasRunning = true;
+                refused = false;
+                if (!GuestService.on) GuestService.run(MainActivity.this); // also when it was started from a computer
+            }
             handler.postDelayed(this, state == Native.SHOWN ? 1000 : 300);
         }
     };

@@ -19,6 +19,14 @@ mkdir -p "$R"/proc/sys/{kernel,vm}
 echo 0 > "$R/proc/sys/kernel/kptr_restrict"
 echo 32 > "$R/proc/sys/vm/mmap_rnd_bits"
 echo 16 > "$R/proc/sys/vm/mmap_rnd_compat_bits"
+# What a phone does not show to apps, and some of the guest's programs do not go on without; see path_call in engine.c
+mkdir -p "$R"/sys/fs/fuse/connections "$R"/sys/class/{net,udc} "$R"/proc/net "$R"/proc/sys/net/ipv{4,6}/{conf/all,neigh}
+printf 'nodev\ttmpfs\nnodev\tproc\nnodev\tsysfs\n\text4\n' > "$R/proc/filesystems"
+echo 0 | tee "$R"/proc/sys/net/ipv4/ip_forward "$R"/proc/sys/net/ipv{4,6}/conf/all/forwarding > /dev/null
+echo "0.50 0.50 0.50 1/500 1000" > "$R/proc/loadavg"
+printf 'cpu  100 0 100 10000 0 0 0 0 0 0\ncpu0 100 0 100 10000 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime 1600000000\nprocesses 1000\nprocs_running 1\nprocs_blocked 0\n' > "$R/proc/stat"
+echo "Linux version 4.19.0 (droidbox)" > "$R/proc/version"
+: | tee "$R"/proc/{vmstat,zoneinfo,diskstats,swaps,modules,interrupts} "$R"/proc/net/if_inet6 > /dev/null
 # 64-bit only: the engine has no 32-bit side, and each phone process counts
 sed -i -E 's/^(ro\.(vendor\.)?product\.cpu\.abilist)=.*/\1=ABI64/; s/^(ro\.(vendor\.)?product\.cpu\.abilist32)=.*/\1=/; s/^(ro\.(vendor\.)?product\.cpu\.abilist64)=.*/\1=ABI64/; s/^ro\.zygote=.*/ro.zygote=zygote64/' \
     "$R/system/build.prop" "$R/vendor/build.prop" "$R/vendor/default.prop"
@@ -49,6 +57,7 @@ cp "${DBX_WORK:-$HOME/droidbox-work}/rootless/${abi/arm64-v8a/arm64}/audio_servi
 off=" ueventd wificond vendor.wifi_hal_legacy vendor.ril-daemon vendor.sensors-hal-2-1-mock traced traced_probes traced_perf heapprofd usbd
  vendor.bluetooth-1-1 vendor.gnss-2-1 vendor.power.stats-hal-1-0-mock iorapd mdnsd incidentd storaged "
 [ -z "$LITE" ] || off+="statsd mediametrics gpu credstore "
+all_off=
 for f in "$R"/system/etc/init/*.rc "$rc"/*.rc "$R"/vendor/etc/init/*.rc "$R"/vendor/etc/init/hw/*.rc "$R"/system/apex/*/etc/*.rc; do
     [ -f "$f" ] || continue
     names=
@@ -58,10 +67,12 @@ for f in "$R"/system/etc/init/*.rc "$rc"/*.rc "$R"/vendor/etc/init/*.rc "$R"/ven
         if [ "$class" = 1 ] || [[ "$off" =~ [[:space:]]"$name"[[:space:]] ]]; then names+=" $name "; fi
     done < <(grep -E '^service ' "$f")
     [ -n "$names" ] || grep -q '# by droidbox$' "$f" || continue
+    all_off+=$names
     awk -v names="$names" '{ print } $1 == "service" && index(names, " " $2 " ") { print "    disabled # by droidbox" }' \
         <(grep -v '# by droidbox$' "$f") > "$f.new"
     cat "$f.new" > "$f"; rm "$f.new"
 done
+for n in $all_off; do sed -i -E "/^ *onrestart restart $n\$/d" "$rc"/*.rc; done # it would start them
 # Others wait for what is declared here and does not come
 rm -f "$R"/vendor/etc/vintf/manifest/android.hardware.{sensors,gnss,wifi,power.stats}@*.xml
 python3 -I - "$R" <<'PY'
@@ -80,6 +91,12 @@ for t in iptables-restore ip6tables-restore; do
     printf "%s\n" "#!/system/bin/sh" 'while read -r l; do case $l in "#PING") echo "$l" ;; esac; done' > "$R/system/bin/$t"
     chmod 755 "$R/system/bin/$t"
 done
+# What only 32-bit programs use, and drivers for graphics cards that nobody can reach from here
+rm -rf "$R"/{system,vendor,system/apex/*}/lib "$R"/system/framework/{,oat/}{x86,arm} "$R"/system/apex/*/javalib/{x86,arm} "$R"/system/bin/arm \
+    "$R"/vendor/lib64/hw/vulkan.{broadcom,freedreno,intel,intel_hasvk,nouveau,radeon,panfrost}.so
+find "$R/system" -type d \( -path '*/oat/x86' -o -path '*/oat/arm' \) -prune -exec rm -rf {} +
+# The one that installd calls to compile apps
+[ ! -f "$R/system/apex/com.android.art/bin/dex2oat64" ] || for d in "" d; do ln -sf dex2oat${d}64 "$R/system/apex/com.android.art/bin/dex2oat${d}32"; done
 # The screen, sound and input of the window on the host
 L=${DBX_WORK:-$HOME/droidbox-work}/out/${abi/arm64-v8a/arm64}/vendor
 cp "$L"/lib64/hw/{gralloc,hwcomposer,audio.primary}.droidbox.so "$R/vendor/lib64/hw/"
@@ -109,6 +126,8 @@ on property:sys.boot_completed=1
 RC
 cat > "$R/system/bin/droidbox-setup" <<'SH'
 #!/system/bin/sh
+# There is no radio behind it, and its app would only stop again and again
+settings put global bluetooth_on 0
 cmd battery set -f level 100; cmd battery set -f ac 1; cmd battery set -f status 5; cmd battery set -f present 1
 SH
 chmod 644 "$R/system/etc/init/droidbox.rc"; chmod 755 "$R/system/bin/droidbox-setup"

@@ -16,7 +16,9 @@ import android.os.IBinder;
 public final class GuestService extends Service {
     private static final String STOP = "stop", CHANNEL = "guest";
 
-    static void run(Context c) { c.startForegroundService(new Intent(c, GuestService.class)); }
+    static volatile boolean on;
+
+    static void run(Context c) { on = true; c.startForegroundService(new Intent(c, GuestService.class)); }
 
     @Override public int onStartCommand(Intent i, int flags, int id) {
         if (i != null && STOP.equals(i.getAction())) {
@@ -44,6 +46,8 @@ public final class GuestService extends Service {
     private boolean has(String permission) {
         return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
     }
+
+    @Override public void onDestroy() { on = false; }
 
     @Override public IBinder onBind(Intent i) { return null; }
 }

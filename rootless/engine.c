@@ -20,6 +20,7 @@
 #include <linux/errno.h>
 #include <linux/fcntl.h>
 #include <linux/filter.h>
+#include <linux/netlink.h>
 #include <linux/prctl.h>
 #include <linux/seccomp.h>
 #include <linux/un.h>
@@ -88,6 +89,7 @@ void *memset(void *d, int v, size_t n) { volatile char *a = d; while (n--) *a++ 
 static size_t len(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 static int starts(const char *s, const char *with) { while (*with) if (*s++ != *with++) return 0; return 1; }
 static int same(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return *a == *b; }
+static int ends(const char *s, const char *with) { size_t n = len(s), m = len(with); return n >= m && same(s + n - m, with); }
 /* PATH is under, or is, DIR. */
 static int in(const char *path, const char *dir) { size_t n = len(dir); return starts(path, dir) && (!path[n] || path[n] == '/'); }
 static void say(const char *s) { CALL(write, 2, s, len(s)); }
@@ -117,12 +119,13 @@ static const char *const g_host_dirs[] = {"/proc", "/sys"};
 static const char *const g_host_devices[] = {"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty",
     "/dev/ptmx", "/dev/pts", "/dev/fd", "/dev/ashmem"};
 
-/* Kernel settings that the guest's init insists on; it gets files of its own for them */
+/* The guest gets files of its own for: kernel settings that its init insists on, and USB, which
+   init would look for each time it does anything, while apps may not */
 static const char *const g_own_settings[] = {"/proc/sys/kernel/kptr_restrict", "/proc/sys/vm/mmap_rnd_bits",
-    "/proc/sys/vm/mmap_rnd_compat_bits"};
+    "/proc/sys/vm/mmap_rnd_compat_bits", "/sys/class/udc"};
 
 static int of_host(const char *g) {
-    if (starts(g, "/proc/sys/")) for (size_t i = 0; i < NELEM(g_own_settings); i++) if (same(g, g_own_settings[i])) return 0;
+    if (starts(g, "/proc/") || starts(g, "/sys/")) for (size_t i = 0; i < NELEM(g_own_settings); i++) if (same(g, g_own_settings[i])) return 0;
     for (size_t i = 0; i < NELEM(g_host_dirs); i++) if (in(g, g_host_dirs[i])) return 1;
     if (starts(g, "/dev/")) for (size_t i = 0; i < NELEM(g_host_devices); i++) if (in(g, g_host_devices[i])) return 1;
     return 0;
@@ -194,7 +197,7 @@ static __attribute__((noinline)) int translate(int dir, const char *path, int ho
         char *q = p;
         while (*q == '/') q++;
         if (!*q && (how & NOFOLLOW) && !*p) break;
-        if (of_host(g) && !(starts(p, "/") && starts(g, "/proc") && settings_ahead(g, p))) { /* the kernel can follow these itself */
+        if (of_host(g) && !(starts(p, "/") && settings_ahead(g, p))) { /* the kernel can follow these itself */
             if (*p) { size_t m = len(p); if (n + m >= PATH) return -ENAMETOOLONG; memcpy(g + n, p, m + 1); n += m; }
             break;
         }
@@ -345,7 +348,7 @@ static const short g_other[] = {__NR_mount, __NR_fchownat, __NR_readlinkat, __NR
     __NR_linkat, __NR_fstat, __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid, __NR_getresuid, __NR_getresgid, __NR_setuid,
     __NR_setgid, __NR_setreuid, __NR_setregid, __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid, __NR_capget, __NR_bind,
     __NR_connect, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr, __NR_rt_sigaction, __NR_rt_sigprocmask, __NR_reboot, __NR_getsockname, __NR_getpeername,
-    __NR_timerfd_create, __NR_sigaltstack, __NR_fchown, __NR_setxattr, __NR_lsetxattr, __NR_fsetxattr};
+    __NR_timerfd_create, __NR_sigaltstack, __NR_fchown, __NR_setxattr, __NR_lsetxattr, __NR_fsetxattr, __NR_socket};
 
 struct k_sigaction { void *handler; unsigned long flags; void *restorer; unsigned long mask; };
 
@@ -353,7 +356,8 @@ struct k_sigaction { void *handler; unsigned long flags; void *restorer; unsigne
    only for the process that began at that time; one that was forked and changed nothing is what its parent is. */
 struct who { u32 uid, gid; u64 since; };
 #define PIDS (1 << 22)
-static struct who *g_who;
+static struct who *g_who; /* [0].uid is the process number of the guest's init */
+static int g_init;
 
 static u64 process_stat(u32 pid, u32 *parent) {
     char p[40] = "/proc/", b[512], *q = b;
@@ -390,19 +394,55 @@ static void open_ids(void) {
     CALL(close, fd);
     if (!FAILED(m)) g_who = (void *)m;
     tell_ids();
+    if (g_init) g_who[0].uid = CALL(getpid);
+}
+/* Who a process of the guest is */
+static void find_ids(u32 pid, u32 *uid, u32 *gid) {
+    u32 parent = 0;
+    if (g_who) for (int up = 0; up < 8 && pid > 0 && pid < PIDS; up++, pid = parent) {
+        struct who w = g_who[pid];
+        u64 since = process_stat(pid, &parent);
+        if (w.since && (w.since == since || !since)) { *uid = w.uid; *gid = w.gid; return; }
+        if (!since) return;
+    }
+}
+static u32 process_of(const char *g, const char **rest) { /* /proc/PID... */
+    u32 pid = 0;
+    if (!starts(g, "/proc/")) return 0;
+    for (g += 6; *g >= '0' && *g <= '9'; g++) pid = pid * 10 + *g - '0';
+    *rest = g;
+    return pid;
+}
+/* The owners that the kernel writes into /proc/PID/status are all the app: a copy with those of the guest */
+static __attribute__((noinline)) long guest_status(u32 pid, long fd, int flags) {
+    char b[4096], o[4096 + 128];
+    long n = CALL(read, fd, b, sizeof(b)), m = 0;
+    u32 id[2] = {g_host_uid, g_host_uid};
+    find_ids(pid, id, id + 1);
+    long copy = n > 0 && id[0] != g_host_uid ? CALL(memfd_create, "status", flags & O_CLOEXEC ? 1 : 0) : -1;
+    if (copy < 0) { CALL(lseek, fd, 0, 0); return fd; }
+    for (long i = 0; i < n;) {
+        int which = b[i] == 'U' && n - i > 4 && b[i + 1] == 'i' && b[i + 2] == 'd' ? 0 : b[i] == 'G' && n - i > 4 && b[i + 1] == 'i' && b[i + 2] == 'd' ? 1 : -1;
+        if (which >= 0) {
+            memcpy(o + m, b + i, 4); m += 4;
+            for (int k = 0; k < 4; k++) { o[m++] = '\t'; m = number(o + m, id[which]) - o; }
+            o[m++] = '\n';
+            while (i < n && b[i++] != '\n') {}
+        } else
+            do o[m++] = b[i]; while (b[i++] != '\n' && i < n);
+    }
+    CALL(write, copy, o, m);
+    CALL(lseek, copy, 0, 0);
+    CALL(close, fd);
+    return copy;
 }
 static long peer_ids(long *a) {
     long r = CALL(getsockopt, a[0], a[1], a[2], a[3], a[4]);
     if (r || !g_who || *(u32 *)a[4] < sizeof(struct ucred)) return r;
     struct ucred *c = (void *)a[3];
     if (c->uid != g_host_uid) return 0; /* not of the guest */
-    u32 pid = c->pid, parent = 0;
-    for (int up = 0; up < 8 && pid > 0 && pid < PIDS; up++, pid = parent) {
-        struct who w = g_who[pid];
-        u64 since = process_stat(pid, &parent);
-        if (w.since && (w.since == since || !since)) { c->uid = w.uid; c->gid = w.gid; return 0; }
-        if (!since) return 0;
-    }
+    find_ids(c->pid, &c->uid, &c->gid);
+    if (c->pid && (u32)c->pid == g_who[0].uid) c->pid = 1; /* init, which knows its own requests by that */
     return 0;
 }
 static void set_ids(unsigned *id, long r, long e, long s) {
@@ -416,6 +456,9 @@ static void self_fd(char *p, int fd) { memcpy(p, "/proc/self/fd/", 14); number(p
 static void owner(u32 *uid_gid, u32 mode, const char *path, int fd, int follow) {
     u32 o[2] = {0, 0};
     if (uid_gid[0] != g_host_uid) return;
+    const char *rest;
+    u32 pid = path ? process_of(path, &rest) : 0;
+    if (pid) { find_ids(pid, uid_gid, uid_gid + 1); return; }
     if ((mode & 0170000) == 0100000 || (mode & 0170000) == 0040000) {
         long n = path ? dbx_call(follow ? __NR_getxattr : __NR_lgetxattr, (long)path, (long)OWNER, (long)o, sizeof(o), 0, 0)
                       : CALL(fgetxattr, fd, OWNER, o, sizeof(o));
@@ -451,11 +494,9 @@ static __attribute__((noinline)) long attribute_call(long nr, long *a, int by_fd
     return dbx_call(nr, a[0], a[1], a[2], a[3], a[4], 0);
 }
 
-/* A Unix socket's name in the file system */
-static __attribute__((noinline)) long socket_call(long nr, long fd, const struct sockaddr_un *a, long size) {
-    if (size <= 3 || a->sun_family != AF_UNIX || a->sun_path[0] != '/') return dbx_call(nr, fd, (long)a, size, 0, 0, 0);
+/* A Unix socket's name in the file system, for the phone. Returns its size. */
+static __attribute__((noinline)) long host_name(const struct sockaddr_un *a, long size, struct sockaddr_un *b) {
     char path[UNIX_PATH_MAX + 1], out[PATH];
-    struct sockaddr_un b = {.sun_family = AF_UNIX};
     size_t n = size - offsetof(struct sockaddr_un, sun_path);
     if (n > UNIX_PATH_MAX) return -EINVAL;
     memcpy(path, a->sun_path, n);
@@ -463,9 +504,73 @@ static __attribute__((noinline)) long socket_call(long nr, long fd, const struct
     int bad = translate(AT_FDCWD, path, 0, out, NULL);
     if (bad) return bad;
     n = len(out);
-    if (n >= sizeof(b.sun_path)) return -ENAMETOOLONG;
-    memcpy(b.sun_path, out, n + 1);
-    return dbx_call(nr, fd, (long)&b, offsetof(struct sockaddr_un, sun_path) + n + 1, 0, 0, 0);
+    if (n >= sizeof(b->sun_path)) return -ENAMETOOLONG;
+    b->sun_family = AF_UNIX;
+    memcpy(b->sun_path, out, n + 1);
+    return offsetof(struct sockaddr_un, sun_path) + n + 1;
+}
+static long socket_call(long nr, long fd, const struct sockaddr_un *a, long size) {
+    if (size >= 2 && a->sun_family == AF_NETLINK) {
+        long r = dbx_call(nr, fd, (long)a, size, 0, 0, 0);
+        return r == -EINVAL || r == -EPERM || r == -EACCES ? 0 : r; /* a silent one, or a group that is closed to apps */
+    }
+    if (size <= 3 || a->sun_family != AF_UNIX || a->sun_path[0] != '/') return dbx_call(nr, fd, (long)a, size, 0, 0, 0);
+    struct sockaddr_un b;
+    long n = host_name(a, size, &b);
+    return n < 0 ? n : dbx_call(nr, fd, (long)&b, n, 0, 0, 0);
+}
+/* A phone lets apps have few kinds of netlink. For the others there is a socket on which nothing happens, except that each
+ * request is answered as the kernel does for programs without privileges. Only programs that have one pay for looking at
+ * what is sent: they get one more filter. */
+static void watch_sends(void) {
+    static int done;
+    if (__atomic_exchange_n(&done, 1, __ATOMIC_RELAXED)) return;
+    unsigned long ip = (unsigned long)dbx_after_call;
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sendmsg, 1, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sendto, 0, 4),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)ip, 0, 1), /* the lower half is enough to know the engine by */
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p = {NELEM(f), f};
+    CALL(seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &p);
+}
+static long new_socket(long *a) {
+    long r = CALL(socket, a[0], a[1], a[2]);
+    if (a[0] != AF_NETLINK || (r != -EACCES && r != -EPERM)) return r;
+    r = CALL(socket, AF_UNIX, SOCK_DGRAM | (a[1] & (SOCK_CLOEXEC | SOCK_NONBLOCK)), 0);
+    if (FAILED(r)) return r;
+    struct sockaddr_un any = {.sun_family = AF_UNIX};
+    CALL(bind, r, &any, sizeof(any.sun_family)); /* the kernel gives it a name of 6 bytes */
+    watch_sends();
+    return r;
+}
+static __attribute__((noinline)) long send_call(long nr, long *a) {
+    const struct sockaddr_un *to = nr == __NR_sendto ? (void *)a[4] : NULL;
+    if (to && a[5] > 3 && to->sun_family == AF_UNIX && to->sun_path[0] == '/') {
+        struct sockaddr_un b;
+        long n = host_name(to, a[5], &b);
+        return n < 0 ? n : dbx_call(nr, a[0], a[1], a[2], a[3], (long)&b, n);
+    }
+    long r = dbx_call(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+    if (r != -EINVAL && r != -ENOTCONN) return r;
+    struct sockaddr_un me;
+    u32 n = sizeof(me);
+    if (CALL(getsockname, a[0], &me, &n) || me.sun_family != AF_UNIX || n != 8 || me.sun_path[0]) return r;
+    struct iovec one = {(void *)a[1], a[2]}, *v = &one;
+    size_t parts = 1, all = 0, got = 0;
+    if (nr == __NR_sendmsg) { struct msghdr *m = (void *)a[1]; v = m->msg_iov; parts = m->msg_iovlen; }
+    struct { struct nlmsghdr h; int error; struct nlmsghdr of; } reply = {.error = -EPERM};
+    for (size_t i = 0; i < parts; all += v[i++].iov_len)
+        for (size_t j = 0; j < v[i].iov_len && got < sizeof(reply.of); j++) ((char *)&reply.of)[got++] = ((char *)v[i].iov_base)[j];
+    if (got < sizeof(reply.of)) return all;
+    reply.h = (struct nlmsghdr){sizeof(reply), NLMSG_ERROR, 0, reply.of.nlmsg_seq, reply.of.nlmsg_pid};
+    CALL(sendto, a[0], &reply, sizeof(reply), MSG_DONTWAIT | MSG_NOSIGNAL, &me, n);
+    return all;
 }
 /* The names of sockets, as the guest gave them */
 static long socket_name_call(long nr, long *a) {
@@ -538,7 +643,16 @@ static __attribute__((noinline)) long path_call(const struct path_call *c, long 
             CALL(mknodat, AT_FDCWD, out, 0010600, 0);
             a[2] = O_RDWR | (flags & O_CLOEXEC);
         }
+        if (c->nr == __NR_openat && starts(g, "/sys/") && ends(g, "/trace_marker")) return -EACCES; /* apps can open it, but zygote cannot look at what it is */
         long r = dbx_call(c->nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+        if ((r == -EACCES || r == -EPERM) && of_host(g) && g_root_len + len(g) < PATH) { /* closed to apps: the guest may have one of its own */
+            memcpy(out, g_root, g_root_len);
+            memcpy(out + g_root_len, g, len(g) + 1);
+            long own = dbx_call(c->nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+            if (own != -ENOENT && own != -ENOTDIR) r = own;
+        }
+        const char *rest;
+        if (r >= 0 && c->nr == __NR_openat && !(flags & O_ACCMODE)) { u32 pid = process_of(g, &rest); if (pid && same(rest, "/status")) return guest_status(pid, r, flags); }
         if (r >= 0 && made) give_file(out, g_id[1], g_id[4]);
         if (r == -EEXIST && c->nr == __NR_symlinkat && same(g, "/data/user/0")) r = 0; /* zygote made a new /data, or thinks so: mounts do nothing */
         if (!r && c->nr == __NR_newfstatat) stat_owner((char *)a[2], out, 0, follow);
@@ -651,6 +765,8 @@ static long handle(long nr, long *a, ucontext_t *uc) {
     case __NR_renameat2: case __NR_linkat: return two_paths(nr, a);
     case __NR_mmap: return binder_mmap(a);
     case __NR_ioctl: return binder_ioctl(a);
+    case __NR_sendmsg: case __NR_sendto: return send_call(nr, a);
+    case __NR_socket: return new_socket(a);
     case __NR_bind: case __NR_connect: return socket_call(nr, a[0], (void *)a[1], a[2]);
     case __NR_getsockname: case __NR_getpeername: return socket_name_call(nr, a);
     case __NR_getsockopt: return peer_ids(a);
@@ -721,6 +837,12 @@ static void install_filter(void) {
     ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SO_PEERCRED, 0, 1));
     ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
     ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    /* What is sent to a name, which may be a path */
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sendto, 0, 4));
+    ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[4])));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0));
+    ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
+    ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     /* Binder: its ioctls, and the kind of mmap that only its library does */
     ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 0, 4));
     ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[1])));
@@ -764,8 +886,10 @@ __attribute__((used)) _Noreturn void begin(unsigned long *sp) {
     unsigned long bit = SYSBIT;
     CALL(rt_sigaction, SIGSYS, &s, 0, 8);
     CALL(rt_sigprocmask, SIG_UNBLOCK, &bit, 0, 8);
+    g_init = first && same(program, "/system/bin/init");
     open_ids();
     if (first) {
+        if (g_init) CALL(prctl, PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); /* a phone has no process namespaces for apps: orphans go to the guest's init */
         binder_start();
         install_filter();
         CALL(chdir, g_root);
