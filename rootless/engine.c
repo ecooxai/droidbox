@@ -1,0 +1,552 @@
+/* droidbox's engine for phones without root.
+ *
+ * Runs a guest program inside an ordinary app. The guest's file system is a folder of the app. A seccomp filter turns
+ * the few system calls that matter (paths, identities, signals, exec) into SIGSYS in the calling thread; the handler
+ * here, in the same process, carries them out with changed arguments. All others go straight to the kernel, so there
+ * is no tracer and no switch to another process.
+ *
+ * The kernel starts this program in place of each guest program; it loads that one and its linker the way the kernel
+ * would, and jumps there. It shares the process with the guest's libc, so it uses no libc and no thread storage.
+ *
+ * usage: engine 0 ROOT PROGRAM(in the guest) ARGV0 [ARGS...]      later starts, by the guest's execve:
+ *        engine 1 ROOT IDS PROGRAM ARGV0 [ARGS...]
+ *
+ * This is a compatibility layer, not a wall: a guest program that wants out can get out, as far as the app itself may. */
+#include <asm/sigcontext.h>
+#include <asm/unistd.h>
+#include <elf.h>
+#include <linux/audit.h>
+#include <linux/errno.h>
+#include <linux/fcntl.h>
+#include <linux/filter.h>
+#include <linux/prctl.h>
+#include <linux/seccomp.h>
+#include <linux/un.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/ucontext.h>
+
+#define PATH 4096
+#define NELEM(a) (sizeof(a) / sizeof(*(a)))
+#define FAILED(r) ((unsigned long)(r) > -4096ul)
+
+/* --- system calls of our own: all from one place, which the filter lets through ------------------------------ */
+
+long dbx_call(long nr, long a, long b, long c, long d, long e, long f);
+extern char dbx_after_call[], dbx_restorer[];
+#if defined(__x86_64__)
+#define AUDIT AUDIT_ARCH_X86_64
+#define MACHINE EM_X86_64
+__asm__(".text\n.globl dbx_call\ndbx_call:\n mov %rdi,%rax\n mov %rsi,%rdi\n mov %rdx,%rsi\n mov %rcx,%rdx\n mov %r8,%r10\n"
+        " mov %r9,%r8\n mov 8(%rsp),%r9\n syscall\n.globl dbx_after_call\ndbx_after_call:\n ret\n"
+        ".globl dbx_restorer\ndbx_restorer:\n mov $15,%eax\n syscall\n"
+        ".globl _start\n_start:\n mov %rsp,%rdi\n and $-16,%rsp\n call begin\n hlt\n");
+static _Noreturn void jump(unsigned long pc, unsigned long *sp) {
+    __asm__ volatile("mov %0,%%rsp\n xor %%edx,%%edx\n xor %%ebp,%%ebp\n jmp *%1" ::"r"(sp), "r"(pc) : "rdx");
+    __builtin_unreachable();
+}
+#define G(uc, r) ((uc)->uc_mcontext.gregs[r])
+#define ARGS(uc) {G(uc, REG_RDI), G(uc, REG_RSI), G(uc, REG_RDX), G(uc, REG_R10), G(uc, REG_R8), G(uc, REG_R9)}
+#define RESULT(uc) G(uc, REG_RAX)
+#elif defined(__aarch64__)
+#define AUDIT AUDIT_ARCH_AARCH64
+#define MACHINE EM_AARCH64
+__asm__(".text\n.globl dbx_call\ndbx_call:\n mov x8,x0\n mov x0,x1\n mov x1,x2\n mov x2,x3\n mov x3,x4\n mov x4,x5\n mov x5,x6\n"
+        " svc #0\n.globl dbx_after_call\ndbx_after_call:\n ret\n.globl dbx_restorer\ndbx_restorer:\n mov x8,#139\n svc #0\n"
+        ".globl _start\n_start:\n mov x0,sp\n bl begin\n brk #0\n");
+static _Noreturn void jump(unsigned long pc, unsigned long *sp) {
+    __asm__ volatile("mov sp,%0\n mov x0,#0\n mov x29,#0\n mov x30,#0\n br %1" ::"r"(sp), "r"(pc) : "x0", "x30");
+    __builtin_unreachable();
+}
+#define ARGS(uc) {(uc)->uc_mcontext.regs[0], (uc)->uc_mcontext.regs[1], (uc)->uc_mcontext.regs[2], \
+                  (uc)->uc_mcontext.regs[3], (uc)->uc_mcontext.regs[4], (uc)->uc_mcontext.regs[5]}
+#define RESULT(uc) (uc)->uc_mcontext.regs[0]
+#endif
+#define C6(n, a, b, c, d, e, f, ...) dbx_call(n, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), (long)(f))
+#define CALL(n, ...) C6(__NR_##n, ##__VA_ARGS__, 0, 0, 0, 0, 0, 0)
+
+/* --- what a libc would have ---------------------------------------------------------------------------------- */
+
+void *memcpy(void *d, const void *s, size_t n) { char *a = d; const char *b = s; while (n--) *a++ = *b++; return d; }
+void *memset(void *d, int v, size_t n) { volatile char *a = d; while (n--) *a++ = v; return d; }
+static size_t len(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
+static int starts(const char *s, const char *with) { while (*with) if (*s++ != *with++) return 0; return 1; }
+static int same(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return *a == *b; }
+/* PATH is under, or is, DIR. */
+static int in(const char *path, const char *dir) { size_t n = len(dir); return starts(path, dir) && (!path[n] || path[n] == '/'); }
+static void say(const char *s) { CALL(write, 2, s, len(s)); }
+static _Noreturn void die(const char *what, const char *more) {
+    say("droidbox: "); say(what); say(" "); say(more); say("\n");
+    CALL(exit_group, 127);
+    __builtin_unreachable();
+}
+static char *number(char *p, unsigned v) {
+    char t[12]; int n = 0;
+    do t[n++] = '0' + v % 10; while (v /= 10);
+    while (n) *p++ = t[--n];
+    *p = 0;
+    return p;
+}
+
+/* --- state, the same in every guest process ------------------------------------------------------------------- */
+
+static char g_engine[512], g_root[256], g_exe[PATH];
+static size_t g_root_len;
+static unsigned g_host_uid;
+static unsigned g_id[6]; /* real, effective, saved user; the same for the group */
+
+/* --- paths ---------------------------------------------------------------------------------------------------- */
+
+static const char *const g_host_dirs[] = {"/proc", "/sys"};
+static const char *const g_host_devices[] = {"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty",
+    "/dev/ptmx", "/dev/pts", "/dev/fd", "/dev/ashmem"};
+
+static int of_host(const char *g) {
+    for (size_t i = 0; i < NELEM(g_host_dirs); i++) if (in(g, g_host_dirs[i])) return 1;
+    if (starts(g, "/dev/")) for (size_t i = 0; i < NELEM(g_host_devices); i++) if (in(g, g_host_devices[i])) return 1;
+    return 0;
+}
+/* Where a guest path without links is on the phone */
+static int host_path(const char *g, char *out) {
+    size_t n = 0;
+    if (!of_host(g)) {
+        memcpy(out, g_root, n = g_root_len);
+        if (in(g, "/apex")) { memcpy(out + n, "/system", 7); n += 7; }
+    }
+    size_t l = len(g);
+    if (n + l >= PATH) return -ENAMETOOLONG;
+    memcpy(out + n, g, l + 1);
+    if (!out[0]) out[0] = '/', out[1] = 0;
+    return 0;
+}
+/* The other way round, in place. Returns the new length. */
+static size_t guest_path(char *h, size_t n) {
+    if (n < g_root_len || !starts(h, g_root) || (n > g_root_len && h[g_root_len] != '/')) return n;
+    size_t cut = g_root_len;
+    if (n >= cut + 12 && starts(h + cut, "/system/apex")) cut += 7;
+    memcpy(h, h + cut, n -= cut);
+    if (!n) h[n++] = '/';
+    return n;
+}
+
+#define NOFOLLOW 1
+/* Finds what the guest means by PATH, following links as they are for the guest. Results: the path for the kernel,
+ * and in g (may be NULL) the guest's own full path. */
+static __attribute__((noinline)) int translate(int dir, const char *path, int how, char *out, char *g_out) {
+    char g[PATH], rest[PATH], link[PATH];
+    size_t n = 0, r = len(path);
+    if (!r) return -ENOENT;
+    if (r >= PATH) return -ENAMETOOLONG;
+    if (path[0] != '/') {
+        char p[40] = "/proc/self/cwd";
+        if (dir != AT_FDCWD) { memcpy(p, "/proc/self/fd/", 14); number(p + 14, (unsigned)dir); }
+        long k = CALL(readlinkat, AT_FDCWD, p, g, PATH - 1);
+        if (k < 0) return dir == AT_FDCWD ? (int)k : -EBADF;
+        n = guest_path(g, k);
+        if (n == 1) n = 0;
+    }
+    memcpy(rest, path, r + 1);
+    char *p = rest;
+    int links = 0;
+    for (;;) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        char *e = p;
+        while (*e && *e != '/') e++;
+        size_t l = e - p;
+        if (l == 1 && p[0] == '.') { p = e; continue; }
+        if (l == 2 && p[0] == '.' && p[1] == '.') { while (n && g[--n] != '/') {} p = e; continue; }
+        if (n + l + 2 >= PATH) return -ENAMETOOLONG;
+        size_t before = n;
+        g[n++] = '/';
+        memcpy(g + n, p, l);
+        g[n += l] = 0;
+        p = e;
+        char *q = p;
+        while (*q == '/') q++;
+        if (!*q && (how & NOFOLLOW) && !*p) break;
+        if (of_host(g)) { /* the kernel can follow these itself */
+            if (*p) { size_t m = len(p); if (n + m >= PATH) return -ENAMETOOLONG; memcpy(g + n, p, m + 1); n += m; }
+            break;
+        }
+        int bad = host_path(g, out);
+        if (bad) return bad;
+        long k = CALL(readlinkat, AT_FDCWD, out, link, PATH - 1);
+        if (k < 0) continue;
+        if (++links > 40) return -ELOOP;
+        size_t m = len(p);
+        if (k + m >= PATH) return -ENAMETOOLONG;
+        char t[256]; /* the rest is moved behind the link's text; both are in the same place */
+        if (m >= sizeof(t)) return -ENAMETOOLONG;
+        memcpy(t, p, m + 1);
+        memcpy(rest, link, k);
+        memcpy(rest + k, t, m + 1);
+        p = rest;
+        n = link[0] == '/' ? 0 : before;
+    }
+    if (!n) g[n++] = '/';
+    g[n] = 0;
+    if (g_out) memcpy(g_out, g, n + 1);
+    return host_path(n == 1 ? "" : g, out);
+}
+
+/* --- loading a program ---------------------------------------------------------------------------------------- */
+
+struct loaded { unsigned long base, entry, phdr, phnum; char interp[256]; };
+static int prot(int f) { return (f & PF_R ? PROT_READ : 0) | (f & PF_W ? PROT_WRITE : 0) | (f & PF_X ? PROT_EXEC : 0); }
+
+static int load(const char *host, struct loaded *o) {
+    Elf64_Ehdr h;
+    Elf64_Phdr ph[24];
+    long fd = CALL(openat, AT_FDCWD, host, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return fd;
+    int bad = -ENOEXEC;
+    if (CALL(pread64, fd, &h, sizeof(h), 0) != sizeof(h) || *(unsigned *)h.e_ident != 0x464c457f || h.e_machine != MACHINE ||
+        h.e_phnum > NELEM(ph) || CALL(pread64, fd, ph, h.e_phnum * sizeof(*ph), h.e_phoff) < 0) goto out;
+    unsigned long lo = -1ul, hi = 0, pg = 4095;
+    o->interp[0] = 0;
+    for (int i = 0; i < h.e_phnum; i++) {
+        if (ph[i].p_type == PT_LOAD) {
+            if (ph[i].p_vaddr < lo) lo = ph[i].p_vaddr & ~pg;
+            if (ph[i].p_vaddr + ph[i].p_memsz > hi) hi = ph[i].p_vaddr + ph[i].p_memsz;
+        } else if (ph[i].p_type == PT_INTERP && ph[i].p_filesz <= sizeof(o->interp))
+            CALL(pread64, fd, o->interp, ph[i].p_filesz, ph[i].p_offset);
+    }
+    hi = (hi + pg) & ~pg;
+    long at = CALL(mmap, h.e_type == ET_EXEC ? lo : 0, hi - lo, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | (h.e_type == ET_EXEC ? MAP_FIXED : 0), -1, 0);
+    if (FAILED(at)) { bad = at; goto out; }
+    unsigned long bias = at - lo;
+    o->phdr = 0;
+    for (int i = 0; i < h.e_phnum; i++) {
+        Elf64_Phdr *p = &ph[i];
+        if (p->p_type != PT_LOAD) continue;
+        unsigned long s = (bias + p->p_vaddr) & ~pg, fe = bias + p->p_vaddr + p->p_filesz, e = (bias + p->p_vaddr + p->p_memsz + pg) & ~pg;
+        unsigned long fp = (fe + pg) & ~pg;
+        if (p->p_filesz) {
+            long m = CALL(mmap, s, fe - s, prot(p->p_flags), MAP_PRIVATE | MAP_FIXED, fd, p->p_offset & ~pg);
+            if (FAILED(m)) { bad = m; goto out; }
+        } else fp = s;
+        if (e > fp) {
+            long m = CALL(mmap, fp, e - fp, prot(p->p_flags), MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0);
+            if (FAILED(m)) { bad = m; goto out; }
+        }
+        if (p->p_memsz > p->p_filesz && (p->p_flags & PF_W) && fp > fe) memset((void *)fe, 0, fp - fe);
+        if (h.e_phoff >= p->p_offset && h.e_phoff < p->p_offset + p->p_filesz) o->phdr = bias + p->p_vaddr + h.e_phoff - p->p_offset;
+    }
+    o->base = bias;
+    o->entry = bias + h.e_entry;
+    o->phnum = h.e_phnum;
+    bad = 0;
+out:
+    CALL(close, fd);
+    return bad;
+}
+
+/* The guest's execve: the kernel starts this engine again, which then loads the program. */
+static __attribute__((noinline)) long guest_exec(int dir, const char *path, char *const *argv, char *const *envp) {
+    char host[PATH], g[PATH], head[256], ids[80], *q = ids;
+    int bad = translate(dir, path, 0, host, g);
+    if (bad) return bad;
+    if ((bad = CALL(faccessat, AT_FDCWD, host, 1))) return bad;
+    long fd = CALL(openat, AT_FDCWD, host, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return fd;
+    memset(head, 0, sizeof(head));
+    long got = CALL(pread64, fd, head, sizeof(head) - 1, 0);
+    CALL(close, fd);
+    if (got < 4) return -ENOEXEC;
+    size_t n = 0;
+    while (argv && argv[n]) n++;
+    const char *more[3];
+    size_t extra = 0;
+    const char *program = g;
+    if (head[0] == '#' && head[1] == '!') {
+        char *p = head + 2, *e;
+        while (*p == ' ') p++;
+        for (e = p; *e && *e != '\n' && *e != ' '; e++) {}
+        char *option = NULL;
+        if (*e == ' ') { *e++ = 0; while (*e == ' ') e++; if (*e && *e != '\n') option = e; while (*e && *e != '\n') e++; }
+        *e = 0;
+        program = p;
+        more[extra++] = p;
+        if (option) more[extra++] = option;
+        more[extra++] = path;
+    } else if (head[0] != 0x7f) return -ENOEXEC;
+    for (int i = 0; i < 6; i++) { q = number(q, g_id[i]); *q++ = ','; }
+    *q = 0;
+    size_t size = (n + 12) * sizeof(char *);
+    const char **v = (void *)CALL(mmap, 0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (FAILED(v)) return -ENOMEM;
+    size_t k = 0;
+    v[k++] = g_engine; v[k++] = "1"; v[k++] = g_root; v[k++] = ids; v[k++] = program;
+    for (size_t i = 0; i < extra; i++) v[k++] = more[i];
+    for (size_t i = extra ? 1 : 0; i < n; i++) v[k++] = argv[i];
+    if (!n && !extra) v[k++] = program;
+    v[k] = NULL;
+    long r = CALL(execve, g_engine, v, envp);
+    CALL(munmap, v, size);
+    return r;
+}
+
+/* --- the calls that are changed ------------------------------------------------------------------------------- */
+
+/* Which arguments are a folder and a path, and which holds flags where 0x100 is AT_SYMLINK_NOFOLLOW */
+enum { FOLLOW = 0, FLAGS = 1, STAY = 2 };
+struct path_call { short nr; signed char dir, path, follow, flags; };
+static const struct path_call g_path_calls[] = {
+    {__NR_openat, 0, 1, FLAGS, 2}, {__NR_newfstatat, 0, 1, FLAGS, 3}, {__NR_faccessat, 0, 1, FOLLOW, 0},
+    {__NR_mkdirat, 0, 1, STAY, 0}, {__NR_mknodat, 0, 1, STAY, 0}, {__NR_unlinkat, 0, 1, STAY, 0},
+    {__NR_fchmodat, 0, 1, FOLLOW, 0}, {__NR_utimensat, 0, 1, FLAGS, 3}, {__NR_statx, 0, 1, FLAGS, 2},
+    {__NR_statfs, -1, 0, FOLLOW, 0}, {__NR_truncate, -1, 0, FOLLOW, 0}, {__NR_chdir, -1, 0, FOLLOW, 0},
+    {__NR_inotify_add_watch, -1, 1, FOLLOW, 0}, {__NR_symlinkat, 1, 2, STAY, 0},
+};
+/* Calls that need a privilege, for things which here simply are as they are */
+static const short g_ignored[] = {__NR_mount, __NR_umount2, __NR_setgroups, __NR_capset, __NR_fchown, __NR_setxattr, __NR_lsetxattr,
+    __NR_fsetxattr, __NR_chroot, __NR_unshare, __NR_setns, __NR_sethostname, __NR_setdomainname, __NR_reboot, __NR_swapon,
+    __NR_init_module, __NR_finit_module, __NR_delete_module, __NR_syslog, __NR_settimeofday, __NR_clock_settime};
+static const short g_other[] = {__NR_fchownat, __NR_readlinkat, __NR_getcwd, __NR_execve, __NR_execveat, __NR_renameat, __NR_renameat2,
+    __NR_linkat, __NR_fstat, __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid, __NR_getresuid, __NR_getresgid, __NR_setuid,
+    __NR_setgid, __NR_setreuid, __NR_setregid, __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid, __NR_capget, __NR_bind,
+    __NR_connect, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr, __NR_rt_sigaction, __NR_rt_sigprocmask};
+
+struct k_sigaction { void *handler; unsigned long flags; void *restorer; unsigned long mask; };
+#define SYSBIT (1ul << (SIGSYS - 1))
+
+static void set_ids(unsigned *id, long r, long e, long s) {
+    if ((int)r != -1) id[0] = r;
+    if ((int)e != -1) id[1] = e;
+    if ((int)s != -1) id[2] = s;
+}
+static void owner(unsigned *uid_gid) { /* files of the app are root's for the guest */
+    for (int i = 0; i < 2; i++) if (uid_gid[i] == g_host_uid) uid_gid[i] = 0;
+}
+
+/* A Unix socket's name in the file system */
+static __attribute__((noinline)) long socket_call(long nr, long fd, const struct sockaddr_un *a, long size) {
+    if (size <= 3 || a->sun_family != AF_UNIX || a->sun_path[0] != '/') return dbx_call(nr, fd, (long)a, size, 0, 0, 0);
+    char path[UNIX_PATH_MAX + 1], out[PATH];
+    struct sockaddr_un b = {.sun_family = AF_UNIX};
+    size_t n = size - offsetof(struct sockaddr_un, sun_path);
+    if (n > UNIX_PATH_MAX) return -EINVAL;
+    memcpy(path, a->sun_path, n);
+    path[n] = 0;
+    int bad = translate(AT_FDCWD, path, 0, out, NULL);
+    if (bad) return bad;
+    n = len(out);
+    if (n >= sizeof(b.sun_path)) return -ENAMETOOLONG;
+    memcpy(b.sun_path, out, n + 1);
+    return dbx_call(nr, fd, (long)&b, offsetof(struct sockaddr_un, sun_path) + n + 1, 0, 0, 0);
+}
+static __attribute__((noinline)) long two_paths(long nr, long *a) {
+    char x[PATH], y[PATH];
+    int bad = translate(a[0], (char *)a[1], NOFOLLOW, x, NULL);
+    if (!bad) bad = translate(a[2], (char *)a[3], NOFOLLOW, y, NULL);
+    return bad ? bad : dbx_call(nr, AT_FDCWD, (long)x, AT_FDCWD, (long)y, a[4], 0);
+}
+static __attribute__((noinline)) long read_link(long *a) {
+    char host[PATH], g[PATH], to[PATH];
+    int bad = translate(a[0], (char *)a[1], NOFOLLOW, host, g);
+    if (bad) return bad;
+    long n;
+    if (same(g, "/proc/self/exe")) memcpy(to, g_exe, n = len(g_exe));
+    else {
+        n = CALL(readlinkat, AT_FDCWD, host, to, PATH - 1);
+        if (n < 0) return n;
+        if (starts(g, "/proc/")) n = guest_path(to, n);
+    }
+    if (n > a[3]) n = a[3];
+    memcpy((void *)a[2], to, n);
+    return n;
+}
+static __attribute__((noinline)) long path_call(const struct path_call *c, long *a) {
+    const char *path = (char *)a[(int)c->path];
+    int follow = c->follow == FOLLOW, flags = c->follow == FLAGS ? a[(int)c->flags] : 0;
+    if (c->follow == FLAGS)
+        follow = c->nr == __NR_openat ? !(flags & O_NOFOLLOW) && (flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL)
+                                      : !(flags & AT_SYMLINK_NOFOLLOW);
+    if (path && (*path || !(flags & AT_EMPTY_PATH) || c->nr == __NR_openat)) {
+        char out[PATH];
+        int bad = translate(c->dir < 0 ? AT_FDCWD : a[(int)c->dir], path, follow ? 0 : NOFOLLOW, out, NULL);
+        if (bad) return bad;
+        a[(int)c->path] = (long)out;
+        if (c->dir >= 0) a[(int)c->dir] = AT_FDCWD;
+        if (c->nr == __NR_mknodat && ((a[2] & 0170000) == 0020000 || (a[2] & 0170000) == 0060000)) a[2] = 0100000 | (a[2] & 0777), a[3] = 0;
+        long r = dbx_call(c->nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+        if (!r && c->nr == __NR_newfstatat) owner((unsigned *)(a[2] + offsetof(struct stat, st_uid)));
+        return r;
+    }
+    long r = dbx_call(c->nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+    if (!r && c->nr == __NR_newfstatat) owner((unsigned *)(a[2] + offsetof(struct stat, st_uid)));
+    return r;
+}
+
+static long signal_action(long *a) {
+    const struct k_sigaction *new = (void *)a[1];
+    if (a[0] == SIGSYS) { if (a[2]) memset((void *)a[2], 0, sizeof(*new)); return 0; }
+    struct k_sigaction s;
+    if (new) { s = *new; s.mask &= ~SYSBIT; }
+    return CALL(rt_sigaction, a[0], new ? &s : 0, a[2], a[3]);
+}
+
+static long handle(long nr, long *a, ucontext_t *uc) {
+    for (size_t i = 0; i < NELEM(g_path_calls); i++) if (g_path_calls[i].nr == nr) return path_call(&g_path_calls[i], a);
+    for (size_t i = 0; i < NELEM(g_ignored); i++) if (g_ignored[i] == nr) return 0;
+    switch (nr) {
+    case __NR_rt_sigaction: return signal_action(a);
+    case __NR_rt_sigprocmask: { /* on return from this handler the mask is the saved one: change that */
+        unsigned long *m = (unsigned long *)&uc->uc_sigmask, old = *m, s;
+        if (a[1]) {
+            s = *(unsigned long *)a[1];
+            if (a[0] == SIG_BLOCK) *m |= s; else if (a[0] == SIG_UNBLOCK) *m &= ~s; else if (a[0] == SIG_SETMASK) *m = s; else return -EINVAL;
+            *m &= ~SYSBIT;
+        }
+        if (a[2]) *(unsigned long *)a[2] = old;
+        return 0;
+    }
+    case __NR_fstat: {
+        long r = CALL(fstat, a[0], a[1]);
+        if (!r) owner((unsigned *)(a[1] + offsetof(struct stat, st_uid)));
+        return r;
+    }
+    case __NR_fchownat: return 0;
+    case __NR_readlinkat: return read_link(a);
+    case __NR_getcwd: {
+        char p[PATH];
+        long n = CALL(getcwd, p, PATH);
+        if (n < 0) return n;
+        n = guest_path(p, n - 1);
+        if (n + 1 > a[1]) return -ERANGE;
+        p[n] = 0;
+        memcpy((void *)a[0], p, n + 1);
+        return n + 1;
+    }
+    case __NR_execve: return guest_exec(AT_FDCWD, (char *)a[0], (char **)a[1], (char **)a[2]);
+    case __NR_execveat: return guest_exec(a[0], (char *)a[1], (char **)a[2], (char **)a[3]);
+    case __NR_renameat: a[4] = 0; return two_paths(__NR_renameat, a);
+    case __NR_renameat2: case __NR_linkat: return two_paths(nr, a);
+    case __NR_bind: case __NR_connect: return socket_call(nr, a[0], (void *)a[1], a[2]);
+    case __NR_getuid: return g_id[0];
+    case __NR_geteuid: return g_id[1];
+    case __NR_getgid: return g_id[3];
+    case __NR_getegid: return g_id[4];
+    case __NR_getresuid: case __NR_getresgid:
+        for (int i = 0; i < 3; i++) *(unsigned *)a[i] = g_id[i + (nr == __NR_getresgid ? 3 : 0)];
+        return 0;
+    case __NR_setuid: set_ids(g_id, a[0], a[0], a[0]); return 0;
+    case __NR_setgid: set_ids(g_id + 3, a[0], a[0], a[0]); return 0;
+    case __NR_setreuid: set_ids(g_id, a[0], a[1], a[1]); return 0;
+    case __NR_setregid: set_ids(g_id + 3, a[0], a[1], a[1]); return 0;
+    case __NR_setresuid: set_ids(g_id, a[0], a[1], a[2]); return 0;
+    case __NR_setresgid: set_ids(g_id + 3, a[0], a[1], a[2]); return 0;
+    case __NR_setfsuid: return g_id[1];
+    case __NR_setfsgid: return g_id[4];
+    case __NR_capget: /* everything, for the guest's root */
+        if (a[1]) { unsigned v = g_id[1] ? 0 : -1u, *d = (void *)a[1]; for (int i = 0; i < 6; i++) d[i] = v; }
+        return 0;
+    case __NR_getxattr: case __NR_lgetxattr: case __NR_fgetxattr: return -ENODATA;
+    }
+    return -ENOSYS; /* what the phone does not let apps do */
+}
+
+static void on_call(int sig, siginfo_t *si, void *context) {
+    (void)sig;
+    ucontext_t *uc = context;
+    if (si->si_code != 1 /* SYS_SECCOMP */) return;
+    long a[6] = ARGS(uc);
+    RESULT(uc) = handle(si->si_syscall, a, uc);
+}
+
+/* Once per guest; it stays through fork and exec. */
+static void install_filter(void) {
+    static struct sock_filter f[160];
+    unsigned n = 0;
+    unsigned long ip = (unsigned long)dbx_after_call;
+#define ADD(...) f[n++] = (struct sock_filter)__VA_ARGS__
+#define FIELD(x) offsetof(struct seccomp_data, x)
+    ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(arch)));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT, 1, 0));
+    ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS));
+    ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(instruction_pointer)));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)ip, 0, 3));
+    ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(instruction_pointer) + 4));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)(ip >> 32), 0, 1));
+    ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(nr)));
+#define TRAP(k) do { ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (k), 0, 1)); ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP)); } while (0)
+    for (size_t i = 0; i < NELEM(g_path_calls); i++) TRAP(g_path_calls[i].nr);
+    for (size_t i = 0; i < NELEM(g_ignored); i++) TRAP(g_ignored[i]);
+    for (size_t i = 0; i < NELEM(g_other); i++) TRAP(g_other[i]);
+    ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    struct sock_fprog p = {n, f};
+    CALL(prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    if (CALL(prctl, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &p)) die("the filter was refused", "");
+}
+
+static void copy(char *to, const char *from, size_t size) {
+    size_t n = len(from);
+    if (n >= size) die("too long:", from);
+    memcpy(to, from, n + 1);
+}
+
+__attribute__((used)) _Noreturn void begin(unsigned long *sp) {
+    long argc = *sp;
+    char **argv = (char **)(sp + 1);
+    if (argc < 5) die("usage: engine 0 ROOT PROGRAM ARGV0 [ARGS...]", "");
+    int first = argv[1][0] == '0', skip = first ? 4 : 5;
+    copy(g_engine, argv[0], sizeof(g_engine));
+    copy(g_root, argv[2], sizeof(g_root));
+    g_root_len = len(g_root);
+    g_host_uid = CALL(getuid);
+    if (!first) {
+        const char *p = argv[3];
+        for (int i = 0; i < 6; i++, p++) for (g_id[i] = 0; *p >= '0' && *p <= '9'; p++) g_id[i] = g_id[i] * 10 + *p - '0';
+    }
+    const char *program = argv[skip - 1];
+
+    static struct k_sigaction s;
+    s = (struct k_sigaction){on_call, SA_SIGINFO | 0x04000000 /* SA_RESTORER */ | SA_NODEFER, dbx_restorer, 0};
+    unsigned long bit = SYSBIT;
+    CALL(rt_sigaction, SIGSYS, &s, 0, 8);
+    CALL(rt_sigprocmask, SIG_UNBLOCK, &bit, 0, 8);
+    if (first) {
+        install_filter();
+        CALL(chdir, g_root);
+    }
+    static char host[PATH];
+    static struct loaded prog, linker;
+    int bad = translate(AT_FDCWD, program, 0, host, g_exe);
+    if (bad || (bad = load(host, &prog))) die("cannot run", program);
+    unsigned long entry = prog.entry;
+    if (prog.interp[0]) {
+        bad = translate(AT_FDCWD, prog.interp, 0, host, NULL);
+        if (bad || (bad = load(host, &linker))) die("cannot load", prog.interp);
+        entry = linker.entry;
+    }
+    /* The stack as the kernel would have made it: our own arguments go, the rest moves so that it stays aligned. */
+    unsigned long *end = sp + 1 + argc + 1;
+    while (*end++) {}
+    Elf64_auxv_t *aux = (void *)end;
+    for (; aux->a_type != AT_NULL; aux++) switch (aux->a_type) {
+        case AT_PHDR: aux->a_un.a_val = prog.phdr; break;
+        case AT_PHNUM: aux->a_un.a_val = prog.phnum; break;
+        case AT_ENTRY: aux->a_un.a_val = prog.entry; break;
+        case AT_BASE: aux->a_un.a_val = linker.base; break;
+        case AT_EXECFN: aux->a_un.a_val = (unsigned long)g_exe; break;
+        case AT_UID: aux->a_un.a_val = g_id[0]; break;
+        case AT_EUID: aux->a_un.a_val = g_id[1]; break;
+        case AT_GID: aux->a_un.a_val = g_id[3]; break;
+        case AT_EGID: aux->a_un.a_val = g_id[4]; break;
+    }
+    unsigned long *last = (unsigned long *)(aux + 1), *to = sp + (skip & ~1);
+    /* argc and argv move by SKIP, all by an even number of words */
+    if (skip & 1) { /* everything after argv[skip-1] moves down by one word */
+        to = sp + skip - 1;
+        for (unsigned long *p = sp + 1 + skip, *q = to + 1; p < last; ) *q++ = *p++;
+    } else to = sp + skip;
+    *to = argc - skip;
+    jump(entry, to);
+}
