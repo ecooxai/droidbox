@@ -21,7 +21,8 @@ and GPU use. It is published on GitHub, and proven from the published files.
 - [ ] Download the APK from that release, install, clear data, start fresh, verify.
 - [ ] Bring `android-host` into `main`.
 - [ ] No-root engine (`rootless/`), Android 11 guest first; the rooted version stays on Android 16. Steps:
-      (engine compiles, guest shell: done) -> servicemanager with our own binder -> zygote -> screen with the phone's GPU -> app.
+      guest shell, own binder, zygote, system services, home screen (software drawing, on Linux as an ordinary user): done 2026-12-29
+      -> fewer services and processes -> run inside an Android app (targetSdk 28) -> screen with the phone's GPU, touch -> sound -> arm64.
       Tell users about the limit of 32 child processes on Android 12+.
 - [ ] `agent/record.md`: times, results and measurements of the Android and arm64 work; pictures in `agent/recimage/`.
 - [ ] Last: intro video of about 1 minute, narrated with the Codex CLI's text to speech.
@@ -34,26 +35,18 @@ and GPU use. It is published on GitHub, and proven from the published files.
 
 ## State of the no-root engine
 
-`rootless/engine.c` works on this Linux computer as an ordinary user, x86_64 (2026-12-29): guest shell with uid 0, links, scripts,
-files, signals. 200 program starts take 1.4 s; a walk of /system takes 0.073 s against 0.011 s directly.
-The guest's Java machine starts (`dalvikvm64 -showversion`), and its own `init` boots up to starting all
-services (64-bit only), which then stop for lack of binder.
-arm64 compiles but has not run. Not yet run inside an Android app. Next: our own binder (nothing provides `/dev/binder`), which
-servicemanager and nearly all other services need. `rootless/prepare.sh` readies an unpacked root;
-`~/droidbox-work/rootless/init-log.sh SECONDS` tries init in its own process namespace, with the log in `kmsg.txt` beside it.
-Always use such a namespace on this computer: init kills whole process groups.
-Start a guest program: `~/droidbox-work/rootless/x86_64/engine 0 ~/droidbox-work/rootless/r11 /system/bin/sh sh -c 'id'`
-`rootless/build.sh` compiles it into `~/droidbox-work/rootless/ARCH/`.
-The unpacked Android 11 guest is `~/droidbox-work/rootless/r11` (its apex modules are plain folders, so nothing needs mounting).
-The app must have targetSdk 28 to run programs from its own data; `/dev/binder`'s manager is taken by the phone, hence our own binder.
+Works on this Linux computer as an ordinary user, x86_64 (2026-12-29): Android 11 boots from empty data to its home screen,
+`sys.boot_completed`=1 after about 8 s, 65 processes, 1.0 GB (PSS). Picture: `recimage/no-root-android11-home.png`.
+Not yet: inside an Android app, touch, the phone's GPU, sound output, network for guest apps. arm64 compiles, has not run.
+The Bluetooth app of the guest crashes and is restarted again and again (no Bluetooth here): leave it out.
 
-Plan for the binder (`rootless/binder.c`, part of the engine, so still no extra process per call):
-- State of all processes, nodes, references and transactions in one shared file mapped by each engine, behind one futex lock.
-  Per process its receive buffer is a file too; senders map the receiver's buffer and copy once, as the kernel's binder does.
-- Opening `/dev/{binder,hwbinder,vndbinder}` gives a Unix datagram socket: it can be polled (Looper needs that), a datagram
-  wakes the receiver, and SCM_RIGHTS on it carries file descriptors. Threads waiting inside the ioctl sleep on a futex.
-- Filter: trap only binder's ioctl numbers, and only mmap with PROT_READ and MAP_PRIVATE|MAP_NORESERVE, which libbinder uses;
-  the graphics driver's ioctls stay direct.
-- Death of a process: one watcher with a pidfd per process sends the death notices and dead replies.
-- Order: servicemanager + `service list`, then hwservicemanager, then zygote and system_server. Cut the services to the needed ones
-  (phantom process limit).
+- `rootless/engine.c`: takes the place of each guest program, catches its system calls (seccomp, SIGSYS). File owners are kept in the
+  attribute `user.droidbox.owner`; a bind mount of a folder becomes a link; other mounts do nothing.
+- `rootless/binder.c`: our own binder, all state in one shared file. `rootless/tools/binder_state.py ROOT` shows who waits for whom and
+  counts impossible states ("faults", must be 0).
+- `rootless/prepare.sh` readies an unpacked root, `rootless/build.sh` compiles into `~/droidbox-work/rootless/ARCH/`.
+- The guest is `~/droidbox-work/rootless/r11`. `~/droidbox-work/rootless/init-log.sh SECONDS` boots it for that time, in its own
+  process namespace (init kills whole process groups: always do that here); never two at once. `in.sh 'COMMAND'` runs in it,
+  `why.sh` sums up `logcat.txt`.
+- The app must have targetSdk 28 to run programs from its own data. Android 12+ ends apps with more than 32 child processes unless
+  the user turns that off: tell users, and cut the processes.

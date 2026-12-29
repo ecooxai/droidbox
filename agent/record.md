@@ -111,6 +111,10 @@ Taken from display `:100`, stored in `agent/recimage/`.
 | 11:06 | x64 app with the release image built | 1314 MB, not tested yet |
 | 11:07 | Finished Linux x64 package started from its tar, empty data | Boots in 10 s, GPU mode `host`, Firefox opens, 0 crashes, stops cleanly |
 | 11:06 | No-root engine, Android 11 guest, on Linux as an ordinary user | Shell, Java machine and `init` run; services wait for our own binder, not written yet |
+| 11:32 | No-root engine: own binder, file owners, network and audio services | `sys.boot_completed`=1, then the system crashes and restarts in a loop |
+| 11:59 | No-root engine: binder gives work only to threads that serve, as the kernel does | One boot, system stays up, 0 binder faults |
+| 12:04 | No-root engine: folders shown twice are links, start from empty data | Home screen, 65 processes, 1.0 GB (PSS). Only the Bluetooth app crashes |
+| 12:03 | arm64 emulator without directly mapped graphics memory | Reached adb after 11 min, then crashed (its own segmentation fault), as in each try before. App not installed yet |
 
 | Measured idle | CPU (100 = one core) | Memory |
 |---|---|---|
@@ -119,5 +123,6 @@ Taken from display `:100`, stored in `agent/recimage/`.
 | Linux x64 release package, 8 s after leaving Firefox | 12.7, and the window about 7 averaged since its start | 1.14 GiB |
 
 ![](recimage/12-release-linux-x64.png)
+![No-root Android 11 on Linux, started by an ordinary user](recimage/no-root-android11-home.png)
 
 - The arm64 emulator runs in software on this x86 computer: slow, and it once ended during its boot without a message.
