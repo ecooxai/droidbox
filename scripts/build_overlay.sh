@@ -1,9 +1,9 @@
 #!/bin/bash
 # Changed settings of Android's own apps: of the media provider, for a Download folder that the host also writes to,
-# and, in the lite version, of Settings.
+# and of Settings, more of them in the lite version.
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
-O=$OUT/overlay; rm -rf "${OUT:?}/overlay"; mkdir -p "$O"
+O=$OUT/overlay; rm -rf "${OUT:?}/overlay" "$OUT/lite-vendor/overlay"; mkdir -p "$O"
 T=$DBX_WORK/tools/aapt2 # scripts/fetch_sources.sh
 KEY=${DBX_KEYSTORE:-$DBX_WORK/droidbox.keystore}
 [ -f "$KEY" ] || keytool -genkeypair -keystore "$KEY" -storepass droidbox -alias droidbox -keyalg RSA -keysize 3072 \
@@ -19,4 +19,6 @@ build() { # NAME FOLDER
     echo "built droidbox-$1.apk"
 }
 build media "$OUT/vendor/overlay"
-build settings "$OUT/lite-vendor/overlay"
+build settings "$OUT/vendor/overlay"
+build lite "$OUT/lite-vendor/overlay"
+build lite-off "$OUT/lite-vendor/overlay"

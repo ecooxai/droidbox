@@ -1,0 +1,4 @@
+<resources>
+    <!-- The lite version has no Bluetooth to connect devices with. -->
+    <bool name="config_show_top_level_connected_devices">false</bool>
+</resources>

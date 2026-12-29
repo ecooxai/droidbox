@@ -10,7 +10,8 @@ cp -r "$OUT/lite-vendor/." "$CTX/vendor/"
 c=$(docker create --platform "$PLATFORM" "$DBX_IMAGE:release"); trap 'docker rm "$c" >/dev/null' EXIT
 mkdir -p "$CTX/vendor/etc/permissions" "$CTX/vendor/etc/vintf"
 for f in etc/permissions/handheld_core_hardware.xml etc/vintf/manifest.xml build.prop; do docker cp -q "$c:/vendor/$f" "$CTX/vendor/$f"; done
-sed -i -E '/"android\.(hardware\.bluetooth|software\.(backup|print|companion_device_setup|managed_users|telecom))"/d' \
+# The feature Bluetooth stays: without its service in the system, Settings > Accessibility crashes. It is off, and its programs are.
+sed -i -E '/"android\.(software\.(backup|print|companion_device_setup|managed_users|telecom))"/d' \
     "$CTX/vendor/etc/permissions/handheld_core_hardware.xml"
 python3 -I - "$CTX/vendor/etc/vintf/manifest.xml" <<'P'
 import re, sys

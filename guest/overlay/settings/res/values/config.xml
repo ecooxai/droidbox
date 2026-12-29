@@ -1,4 +1,5 @@
 <resources>
-    <!-- The lite version has no Bluetooth, without which this page of Android 16 crashes. -->
-    <bool name="config_show_top_level_connected_devices">false</bool>
+    <!-- These pages need the app com.android.emergency, which is not in the image: they crash. -->
+    <bool name="config_show_emergency_settings">false</bool>
+    <bool name="config_show_emergency_gesture_settings">false</bool>
 </resources>

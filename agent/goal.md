@@ -18,7 +18,9 @@ and GPU use. It is published on GitHub, and proven from the published files.
 6. [ ] GitHub release v1.0.0: files are packed in `~/droidbox-work/rel/v1.0.0`, notes in `~/droidbox-work/rel/notes.md`.
    Download the APK from it, install, clear data, start fresh, verify. Remove the draft `draft-0`.
 7. [ ] Bring `android-host` into `main`.
-8. [ ] Last: intro video of about 1 minute, narrated with the Codex CLI's text to speech.
+8. [ ] Before a second release: `host/droidbox` only loads `android.tar.zst` when no image of that name exists, so an update would keep
+   running the old Android.
+9. [ ] Last: intro video of about 1 minute, narrated with the Codex CLI's text to speech.
 
 ## Done
 

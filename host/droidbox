@@ -39,6 +39,8 @@ die() { echo "droidbox: $*" >&2; exit 1; }
 if command docker info >/dev/null 2>&1; then docker() { command docker "$@"; }; else docker() { sudo docker "$@"; }; fi
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ]; }
 
+id_of() { docker inspect -f '{{.Id}}' "$NAME" 2>/dev/null; }
+
 # The kernel parts Android needs: binder, and the older iptables, whose rules netd writes.
 modules() {
     local want=() m
@@ -140,15 +142,23 @@ load_image() {
 }
 
 case ${1:-run} in
+run|start) if running && made_here && ours window >/dev/null; then echo "droidbox: already running"; exit 0; fi ;;
+esac
+case ${1:-run} in
 run)
     trap 'trap - EXIT; stop' EXIT; trap 'exit 130' INT TERM HUP
     start
     while ours window >/dev/null && running; do sleep 1; done ;;
-start) start ;;
+start)
+    start
+    setsid "$HERE/droidbox" after-window "$(ours window)" "$(id_of)" > /dev/null 2>&1 < /dev/null & ;;
+after-window) # PID ID: not for users; what `start` leaves behind, so that closing the window stops this Android, not a later one
+    tail --pid="$2" -f /dev/null
+    if [ "$(id_of)" = "$3" ]; then stop; fi ;;
 stop) stop ;;
 status) if running; then echo running; else echo stopped; exit 1; fi ;;
 shell) shift; t=-i; [ -t 0 ] && t=-it; docker exec $t "$NAME" /system/bin/sh ${1:+-c "$*"} ;;
-logs) docker exec "$NAME" logcat ;;
+logs) t=-i; [ -t 0 ] && [ -t 1 ] && t=-it; docker exec $t "$NAME" logcat ;; # with a terminal, Ctrl-C ends logcat too
 -h|--help|help) usage ;;
 *) usage >&2; exit 2 ;;
 esac
