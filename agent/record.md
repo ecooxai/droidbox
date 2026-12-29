@@ -192,3 +192,29 @@ Not measured: frame rate of the WebGPU game. The microphone gives sound to apps;
 ![Spawn game with WebGPU in Chromium, no-root app](recimage/noroot-spawn-webgpu.png)
 ![Chromium, no-root app](recimage/noroot-chromium.png)
 ![The child process switch; Android starts after it](recimage/noroot-child-process-switch.png)
+
+## Packages of 1.0.0, 2026-12-29 (built 17:01-17:11 UTC, lite of Android 16 again at 17:37)
+
+Android apps on the x86_64 emulator (Android 16, the PC's GPU). 100 = one core. Memory of the rooted guest is anon + shared; of the no-root
+guest PSS of all processes, which counts files too: do not compare the two. "One touch" = after Stop, touching the screen, on existing data.
+The emulator has no root manager; a small stand-in for `su` answered the rooted app.
+
+| App | Fresh data to booted | One touch | Downloads, 11 checks | Idle at home | Camera | Firefox, 720p with sound |
+|---|---|---|---|---|---|---|
+| Rooted, full | 23 s | 12 s | pass | 1%, 449 MB, 80 processes | 47%, 496 MB | 108%, 768 MB |
+| Rooted, lite | 23 s | 12 s | pass | 0%, 340 MB, 58 processes | 44%, 394 MB | 111%, 850 MB |
+| No-root, full | 24 s | 12 s | pass | 0%, 924 MB, 74 processes | none | 168%, 1799 MB |
+| No-root, lite | 24 s | 13 s | pass | 1%, 843 MB, 65 processes | none | 140%, 1770 MB |
+
+- Downloads and video of the rooted lite app were measured with the build of 17:06; the later one differs only in the list of apps it switches off.
+- Found and fixed: Android 16 lite started only once. It switched off `com.android.sdksandbox`, without which Android does not start again.
+  Earlier tests always began with empty data. Restart on existing data is now part of the test.
+- Found and fixed: a file changed on one side of Downloads stayed old on the other (caches of FUSE in guest and phone).
+- Found and fixed: Settings > Connected devices crashed in lite; the entry is gone.
+- The emulator itself ended once (18:02) when the no-root lite app was force-stopped while a video played. Cause unknown; it did not
+  happen again in 2 repeats with the full app.
+- Material Files and Firefox are installed and open. Not tested here: arm64, a real phone, a real root manager.
+
+![Rooted lite: home after restart, camera](recimage/rooted-lite-restart-camera.png)
+![Rooted lite: Settings](recimage/rooted-lite-settings.png)
+![No-root: Firefox plays, two moments](recimage/noroot-release-video.png)
