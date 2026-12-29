@@ -54,5 +54,6 @@ module hw/gralloc.droidbox.so "$DBX_REPO"/guest/gralloc/{gralloc,gpu}.c & pids+=
 module hw/hwcomposer.droidbox.so "$DBX_REPO"/guest/hwcomposer/hwcomposer.c & pids+=($!)
 module hw/audio.primary.droidbox.so "$DBX_REPO"/guest/audio/audio.c & pids+=($!)
 module libdroidbox_vold.so "$DBX_REPO"/guest/vold/vold.c & pids+=($!)
+module libdroidbox_netd.so "$DBX_REPO"/guest/netd/netd.c & pids+=($!)
 camera & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done

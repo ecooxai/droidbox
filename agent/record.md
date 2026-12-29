@@ -28,6 +28,26 @@ Times are UTC, 2026-12-27, taken from command output (approximate where marked ~
 | 20:53 | **All three fixed**, and checked: Gallery shows the photo, the Storage page opens, and in all four rotations a tap opens the right item while the window takes the new shape. Also fixed: battery shown as 0 % and unplugged, console warning, IPv6 firewall rules (`xt_policy`), log flood, leftover sockets. |
 | 21:02 | **The build made from nothing boots**: 8 s from empty data, both apps present, Storage page opens. |
 
+## Android as host (branch `android-host`)
+
+Times are UTC, 2026-12-29. Host: Google's Android 16 emulator, x86_64, 6 cores, 12 GB, kernel 6.6 (GKI), GPU: Tesla T4 through the emulator.
+
+| Time | Progress |
+| --- | --- |
+| ~07:20 | The arm64 emulator refuses to run on an x86_64 computer; arm64 needs another way of testing. The x86_64 one runs with Vulkan on the Tesla T4. |
+| ~07:30 | Design: the same guest, started as root by `droidbox-enter`. Phone kernels have no pid and user namespaces, so Docker's way does not work; it makes the mounts, network, cgroups and `/dev` itself. |
+| 07:43 | **Android 16 boots on Android 16.** The last obstacle was a socket that adb's shell leaves open: every guest process got it, and zygote aborts on sockets it does not know. |
+| 07:48 | **Home screen from empty data 32 s after start**, network validated, `adb root` and `su` work. Found by watching the CPU: init used 70% of a core for ever and storage stayed locked, because init only accepts its own "relabelled" answer from process 1. Fixed by a patch in `scripts/android_root.py`. |
+
+CPU and memory (`scripts/android/usage.sh`; 100% = one of the phone's 6 cores; software drawing so far):
+
+| Case | Phone, all processes | Memory |
+| --- | --- | --- |
+| Without guest | 7% | 10.6 GB available |
+| Guest at the home screen, still | 9% | 9.9 GB available; the guest's cgroup holds 1.0 GB, caches included |
+
+![](recimage/android-host-home.png)
+
 ## CPU and memory
 
 `scripts/measure.sh`, 1280x720, 100% = one of 32 cores, memory in MiB.
