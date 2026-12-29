@@ -8,19 +8,20 @@ and GPU use. It is published on GitHub, and proven from the published files.
 
 ## Open, in this order
 
-1. [x] **No-root app with Android 11 (`rootless/`), full and lite, x86_64 emulator**: see the tables at the end of `agent/record.md`.
-   Known limits: no camera; apps' scoped storage is not enforced; turning the phone does nothing.
-2. [ ] arm64: **no arm64 test runs until the user connects their phone** (USB, or wireless debugging address and pairing code). Then test
-   the apps there (window, GPU, sound, camera). The arm64 packages are built from the current code.
-3. [x] Android 16 lite. Rule learned: always test a second start on existing data.
-4. [x] Rooted Android 16 app on the x86_64 emulator: table at the end of `agent/record.md`.
-5. [ ] Linux x86_64 packages of 1.0.0: restart on existing data, Downloads, lite Settings.
-6. [ ] GitHub release v1.0.0: files are packed in `~/droidbox-work/rel/v1.0.0`, notes in `~/droidbox-work/rel/notes.md`.
-   Download the APK from it, install, clear data, start fresh, verify. Remove the draft `draft-0`.
-7. [ ] Bring `android-host` into `main`.
-8. [ ] Before a second release: `host/droidbox` only loads `android.tar.zst` when no image of that name exists, so an update would keep
-   running the old Android.
-9. [ ] Last: intro video of about 1 minute, narrated with the Codex CLI's text to speech.
+The user paused the rooted app: only the no-root app (Android 11) until they say otherwise.
+
+1. [ ] Rebuild the no-root roots and APKs (x86_64 + arm64, full + lite). The packed ones lack the Gallery fix, the arm64 camera server and
+   the version mark: `rootless/build_root.sh [lite]`, then `scripts/build_apk.sh noroot [lite]`.
+2. [ ] Test them: x86_64 lite incl. second start; on the phone (`adb -s 192.168.88.3:5555`) a fresh start, camera photo and video, sound,
+   microphone, Downloads, CPU and memory; then the full edition. UI work goes to a Sonnet agent with low effort.
+3. [ ] GitHub release v1.0.0 with the no-root APKs and the intro video: download the APK from it, install, clear data, start fresh, verify.
+   Remove the draft `draft-0`.
+4. [ ] Bring `android-host` into `main`.
+5. [ ] WebGL in the guest is slower than on the phone: 10,000 fish 13 fps against 28 fps. Find where the time goes.
+6. [ ] Faster boot (13.7 s on the phone, the user hopes for 10 s), less memory (about 1.1 GB), turning the phone.
+7. [ ] Paused: rooted app; Linux packages of 1.0.0 (lite Settings); before a second release `host/droidbox` must load a new `android.tar.zst`
+   although an image of that name exists.
+8. [x] Intro video: `~/droidbox-work/video/droidbox-intro.mp4`, built by `cues.json`, `web/film.html`, `render.mjs`, `music.py`, `mix.py` there.
 
 ## Done
 

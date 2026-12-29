@@ -218,3 +218,17 @@ The emulator has no root manager; a small stand-in for `su` answered the rooted 
 ![Rooted lite: home after restart, camera](recimage/rooted-lite-restart-camera.png)
 ![Rooted lite: Settings](recimage/rooted-lite-settings.png)
 ![No-root: Firefox plays, two moments](recimage/noroot-release-video.png)
+
+## No-root on the phone (Xiaomi MI 8, Android 15, Adreno 630), lite, 2026-12-29
+
+| UTC | Step | Result |
+|---|---|---|
+| 19:50 | Start: from the tap to the home screen, read from a screen recording | 13.7 s |
+| 20:03 | WebGL aquarium, 10,000 fish, canvas 1024x1024, Firefox Nightly 164.0a1 in droidbox, 10 s | 11 to 14 fps, mean 12.9 |
+| 20:06 | The same in the phone's own Firefox Nightly 164.0a1 | 26 to 30 fps, mean 28.1 |
+| | Idle | 1% CPU, 1111 MB, 72 processes |
+| | Camera preview | 66% CPU, 1209 MB, 69 processes |
+| | Gallery opens and shows the pictures in Download | works (was "no external storage available") |
+| 20:17 | Intro video, 66 s, 1080p at 60 fps | done |
+
+![Aquarium: droidbox left, the phone itself right (from the intro video)](recimage/phone-aquarium-guest-host.jpg)
