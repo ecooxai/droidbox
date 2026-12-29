@@ -100,3 +100,24 @@ Taken from display `:100`, stored in `agent/recimage/`.
 - Android turns itself off when it sees a present battery at 0 %. At boot it is told 100 % and plugged in; the level has to be set first (an early version had it last, and Android shut down after each boot). The host's real battery is not passed on.
 - SurfaceFlinger's `Scheduler` log tag is off: it logged "Invalid present fence" at every frame. The guest has no fences; frames are finished when shown.
 - Known limits: recorded video's sound starts 0.43 s late and ends about 0.7 s early; Firefox itself blocks WebGPU on Android; apps for ARM only do not run; with `GPU=guest` animation takes about 5 cores for 40 fps.
+
+## Android phones as host, arm64 (branch `android-host`, 2026-12-29)
+
+| UTC | Step | Result |
+|---|---|---|
+| before 08:24 | App for rooted Android phones, x86_64 emulator | Installs, unpacks in 2 to 3 s, boots in about 30 s, phone's own GPU driver; touch, camera preview (30 fps) and photo, Downloads both ways work |
+| before 09:15 | Linux arm64 package on a GitHub arm64 machine | Boots in 15 s, Firefox runs, 0 crashes. No GPU there, so drawn on the CPU; sound not checked |
+| 11:04 | Linux x64 release package built | 943 MB |
+| 11:06 | x64 app with the release image built | 1314 MB, not tested yet |
+| 11:07 | Finished Linux x64 package started from its tar, empty data | Boots in 10 s, GPU mode `host`, Firefox opens, 0 crashes, stops cleanly |
+| 11:06 | No-root engine, Android 11 guest, on Linux as an ordinary user | Shell, Java machine and `init` run; services wait for our own binder, not written yet |
+
+| Measured idle | CPU (100 = one core) | Memory |
+|---|---|---|
+| Guest in the app, x86_64 emulator | about 10 | about 1.9 GB |
+| Linux arm64, GitHub machine | 0.65 | 1.2 GiB |
+| Linux x64 release package, 8 s after leaving Firefox | 12.7, and the window about 7 averaged since its start | 1.14 GiB |
+
+![](recimage/12-release-linux-x64.png)
+
+- The arm64 emulator runs in software on this x86 computer: slow, and it once ended during its boot without a message.

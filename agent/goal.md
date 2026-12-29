@@ -15,7 +15,7 @@ and GPU use. It is published on GitHub, and proven from the published files.
       `PORT=5566 WAIT=600 scripts/android/app.sh emulator-5584 ~/droidbox-work/android/arm64/droidbox-android-arm64.apk`
       2026-12-29: the emulator itself stopped about 8 minutes into its boot, before the app was installed; cause not looked into.
       Start it again with `~/droidbox-work/android/arm-up.sh` (`-wipe-data` for a fresh one).
-- [ ] x86_64 packages from the release image: `DBX_TAG=release scripts/build_android.sh && scripts/build_apk.sh`,
+- [x] (built 2026-12-29; the Linux one is tested, the APK is in `~/droidbox-work/release-work/android/x86_64` and still to test) x86_64 packages from the release image: `DBX_TAG=release scripts/build_android.sh && scripts/build_apk.sh`,
       `scripts/build_release.sh --package` (not while the x86_64 test uses the current APK)
 - [ ] GitHub release: Linux x64 + arm64, Android x64 + arm64, each file below 2 GB. Then remove the draft `draft-0`.
 - [ ] Download the APK from that release, install, clear data, start fresh, verify.
