@@ -45,7 +45,7 @@ if [ "$KIND" = noroot ]; then
     cp "$W/gpu/venus" "$O/root/lib/$ABI/libdroidbox-venus.so"; cp "$W/gpu/droidbox-gpu" "$O/root/lib/$ABI/libdroidbox-gpu.so"
     # Apps for Android 9 may run programs from their own folder, open shared memory the old way and see the network
     sed -i 's/minSdkVersion="[0-9]*"/minSdkVersion="'$API'"/; s/targetSdkVersion="[0-9]*"/targetSdkVersion="28"/; s/android:label="droidbox"/android:label="droidbox 11"/
-        s#^    <uses-permission android:name="android.permission.CAMERA" />#&\n    <uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />#' "$O/AndroidManifest.xml"
+        s#^    <uses-permission android:name="android.permission.CAMERA" />#&\n    <uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />#' "$O/AndroidManifest.xml"
     rename=(--rename-manifest-package com.droidbox.noroot)
 else
     cp "$W/droidbox-enter" "$O/root/lib/$ABI/libdroidbox-enter.so"

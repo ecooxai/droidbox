@@ -1,5 +1,6 @@
 package com.droidbox.app;
 
+import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.res.AssetFileDescriptor;
@@ -51,6 +52,8 @@ final class Guest {
 
     /** Whether Android may end the guest's processes for being too many: not those of root. */
     boolean limited() { return false; }
+
+    static final String[] PERMISSIONS = {Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS};
 
     private String version() throws IOException {
         try {

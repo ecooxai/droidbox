@@ -10,6 +10,7 @@ mkdir -p "$R"/dev/{droidbox,socket}
 i=$(ip -4 route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)
 { echo "interface $i"; echo "address $(ip -4 -o addr show dev "$i" | awk '{print $4; exit}')"; echo "dns $(sed -n 's/^nameserver //p' /etc/resolv.conf | head -1)"; echo unmetered; } > "$R/dev/droidbox/network"
 : > "$R/dev/kmsg"
+S=$W/the-phones-own-folder-Downloads; mkdir "$S"; echo from-phone > "$S/a.txt"; ln -s "$S" "$R/dev/droidbox/downloads"
 procs() { for p in /proc/[0-9]*; do [ "$(readlink "$p/exe" 2>/dev/null)" = "$W/engine" ] && echo "${p#/proc/}"; done; }
 finish() { local l; l=$(procs); [ -z "$l" ] || kill -9 $l; adb disconnect $D > /dev/null 2>&1; rm -rf "$W"; }
 trap finish EXIT
@@ -21,6 +22,10 @@ until [ "$(timeout 5 adb connect $D > /dev/null 2>&1; timeout 5 adb -s $D shell 
 [ "$(g getprop sys.boot_completed)" = 1 ]; check "boot ($((SECONDS - t0)) s)" $?
 timeout 5 adb -s $D root; for i in 1 2 3 4 5 6 7 8; do sleep 1; adb disconnect $D > /dev/null 2>&1; timeout 5 adb connect $D > /dev/null; [ "$(timeout 5 adb -s $D shell id -u | tr -d '\r')" = 0 ] && break; done; [ "$(g id -u)" = 0 ]; check "adb root" $?
 g 'getprop ro.product.cpu.abi; uname -m; getprop ro.build.version.release'
+g 'echo from-guest > /sdcard/Download/b.txt; mkdir /sdcard/Download/d; mv /sdcard/Download/b.txt /sdcard/Download/d/; echo x > /sdcard/x.txt'
+[ "$(g cat /sdcard/Download/a.txt)$(cat "$S/d/b.txt")" = from-phonefrom-guest ]; check "shared Downloads" $?
+[ "$(g 'cd /sdcard/Download/d; /system/bin/pwd; cd /data/media/0; /system/bin/pwd' | tr '\n' ' ')" = "/storage/emulated/0/Download/d /storage/emulated/0 " ] && [ "$(cat "$R/data/media/0/x.txt")" = x ]; check "paths of shared storage" $?
+g dumpsys mount | grep -q 'type=EMULATED.*state=MOUNTED'; check "shared storage is there" $?
 g settings put global device_provisioned 1; sleep 20
 # A program that does not end shows a fault of the engine: say where it waits
 (timeout 20 adb -s $D shell screencap -p /data/local/tmp/s.png) & sleep 8
@@ -55,4 +60,5 @@ if [ -n "$APP" ]; then
 fi
 n=$(g 'logcat -d -b crash' | tee "$O/crash.txt" | grep -c 'FATAL\|signal '); echo "crashes: $n"; [ "$n" = 0 ]; check "no crashes" $?
 timeout 30 adb -s $D logcat -d > "$O/logcat.txt"
+[ "$(grep -c 'storaged not found' "$O/logcat.txt")" -lt 3 ]; check "nothing is looked for each second" $?
 exit $fail

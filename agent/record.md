@@ -161,10 +161,34 @@ No-root Android 11 on GitHub's arm64 machine (Linux, no window, no phone GPU, so
 
 | Version | Boot | Idle | MediaPlayer | Firefox |
 |---|---|---|---|---|
-| Full | 10 s | 0% CPU, 66 processes, 1031 MB | plays | installs, starts |
-| Lite | 32 s | 0% CPU, 57 processes, 951 MB | plays | installs, starts |
+| Full | 11 s | 0% CPU, 66 processes, 1037 MB | plays | installs, starts |
+| Lite | 27 s | 0% CPU, 57 processes, 970 MB | plays | installs, starts |
 
 Before this the media server could not start on arm64 (its library wants an older libaudioclient), which held up the BOOT_COMPLETED
-broadcast for 60 s, twice. In the full version the media server crashed once during boot and was started again by init.
+broadcast for 60 s, twice. In a first run the media server also crashed once; `media_fit.c` stops that, no crash since. Lite waited for a media
+program that it leaves out; since changed, 10 s on x86_64, not measured again on arm64.
 
 ![Firefox on arm64](recimage/noroot-arm64-firefox.png)
+
+No-root Android 11 as an app on the x86_64 emulator with the phone's GPU, 2026-12-29 (100 = one core, memory is PSS of all processes).
+The emulator's graphics driver busy-waits, so CPU while drawing is mostly its kernel time.
+
+| What | Version | CPU | Memory |
+|---|---|---|---|
+| Idle at home | Full | 0% | 904 MB, 74 processes |
+| Idle at home | Lite | 2% | 841 MB, 65 processes |
+| Firefox plays 720p with sound (3 of 3 in lite) | Full / lite | 170% / 172-180% | 2077 / 1504-1527 MB |
+| SuperTuxKart, 59 frames a second | Full | 195% | 1556 MB |
+| Chromium, example.com, nothing moves | Full | 14% | 1332 MB |
+| Chromium, Wikipedia with a pulsing dot | Full | 118% | 1317 MB |
+| Chromium, Spawn's comet-night-7 (WebGPU, Vulkan) | Full | 255% | 1874 MB |
+
+Fresh install, as a user does it: permission prompts, child process dialog, "Open settings" (About phone, then Developer options), the switch,
+back: Android starts by itself. Then: Downloads shared both ways, `/sdcard` and settings kept by an update, media volume 15 of 15, Settings >
+Connected devices opens, Stop ends all processes within 1 s, one touch starts again in 11 s.
+Chromium was black before: our buffers named memory type 0, Dawn wants one in the GPU's own memory (`host/droidbox-gpu.c`).
+Not measured: frame rate of the WebGPU game. The microphone gives sound to apps; a shell recorder with source MIC got zeros, cause unknown.
+
+![Spawn game with WebGPU in Chromium, no-root app](recimage/noroot-spawn-webgpu.png)
+![Chromium, no-root app](recimage/noroot-chromium.png)
+![The child process switch; Android starts after it](recimage/noroot-child-process-switch.png)

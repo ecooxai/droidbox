@@ -1,9 +1,8 @@
 package com.droidbox.app;
 
-import android.Manifest;
+import android.app.NotificationManager;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
@@ -39,7 +38,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private volatile String message;  // from it
     private boolean wasRunning;
     private volatile boolean refused; // it did not start
-    private boolean settingsOpen;
+    private boolean settingsOpen, mayNotify;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -64,10 +63,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         getWindow().setAttributes(p);
         if (Build.VERSION.SDK_INT >= 33)
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::onBackPressed);
-        requestPermissions(new String[] {Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO,
-                Manifest.permission.POST_NOTIFICATIONS}, 1);
-        if (guest.limited()) explainLimit();
-        else begin();
+        message = "";
+        requestPermissions(Guest.PERMISSIONS, 1); // goes on in onRequestPermissionsResult
     }
 
     @Override public void onBackPressed() {
@@ -88,11 +85,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 .setCancelable(false)
                 .setPositiveButton("Open settings", (d, w) -> {
                     settingsOpen = true;
-                    try {
-                        startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
-                    } catch (ActivityNotFoundException e) {
-                        startActivity(new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS)); // where the build number is
-                    }
+                    boolean there = Settings.Global.getInt(getContentResolver(), Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) != 0;
+                    startActivity(new Intent(there ? Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS
+                            : Settings.ACTION_DEVICE_INFO_SETTINGS)); // where the build number is
                 })
                 .setNegativeButton("Start anyway", (d, w) -> begin()).show();
     }
@@ -106,12 +101,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
-        if (!refused && message != null && !message.isEmpty()) GuestService.run(this); // now with what the user allowed
+        GuestService.channel(this); // for apps like the one without root, this makes the phone ask about notifications
+        if (guest.limited()) explainLimit();
+        else begin();
     }
 
     @Override public void onWindowFocusChanged(boolean has) {
         super.onWindowFocusChanged(has);
         if (!has) return;
+        boolean may = getSystemService(NotificationManager.class).areNotificationsEnabled();
+        if (may && !mayNotify && GuestService.on) GuestService.run(this); // it could not show its button before
+        mayNotify = may;
         WindowInsetsController c = getWindow().getInsetsController();
         c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
         c.hide(WindowInsets.Type.systemBars());
@@ -120,7 +120,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void begin() {
         if (working) return;
         working = true;
-        refused = false;
+        refused = GuestService.ending = false;
         message = "Android is starting…";
         Rect size = getWindowManager().getMaximumWindowMetrics().getBounds();
         boolean turned = (getDisplay().getRotation() & 1) != 0; // the guest gets the size of the phone held as it is meant to be
@@ -151,7 +151,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 turn();
             } else {
                 text.setVisibility(View.VISIBLE);
-                if (wasRunning && state == 0) message = "Android has ended.\n" + log() + "\n\nTouch to start it again.";
+                if (wasRunning && state == 0) message = "Android has ended.\n" + (GuestService.ending ? "" : log() + "\n") + "\nTouch to start it again.";
                 else if (state == Native.RUNS) message = "Android is starting…";
                 if (!message.contentEquals(text.getText())) {
                     text.setText(message);
@@ -162,7 +162,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (state != 0) {
                 wasRunning = true;
                 refused = false;
-                if (!GuestService.on) GuestService.run(MainActivity.this); // also when it was started from a computer
+                if (!GuestService.on && !GuestService.ending) GuestService.run(MainActivity.this); // also when it was started from a computer
             }
             handler.postDelayed(this, state == Native.SHOWN ? 1000 : 300);
         }

@@ -8,12 +8,10 @@ and GPU use. It is published on GitHub, and proven from the published files.
 
 ## Open, in this order
 
-1. [ ] **No-root app with Android 11 (`rootless/`) works well, full and lite; then push.** Works on the x86_64 emulator: install, home,
-   touch, network, adb root, Firefox with 720p video, drawing by the phone's GPU. Still to test: sound and microphone, camera,
-   the child process dialog, Stop, restart, data kept on update, Downloads, Chromium, a game, drawing without GPU (`files/no-gpu`),
-   the lite app, and both roots on Linux again. Measure CPU and RAM in every test.
-   The full version keeps Wi-Fi, Bluetooth and phone parts; lite leaves them out.
-2. [ ] arm64 of it: build all parts with `DBX_ARCH=arm64`, 64-bit media programs from Google's image, test on GitHub's arm64 machine.
+1. [x] **No-root app with Android 11 (`rootless/`), full and lite, x86_64 emulator**: see the tables at the end of `agent/record.md`.
+   Known limits: no camera; apps' scoped storage is not enforced; turning the phone does nothing.
+2. [ ] arm64 of it: boots on GitHub's arm64 machine. **No arm64 test runs until the user connects their phone**, then test the app there
+   (window, GPU, sound). The arm64 APKs in the work directory are older than the code: rebuild before the release.
 3. [x] Android 16 lite (`scripts/build_lite.sh`): starts on Linux x64, 400 MB idle (full: 493 MB). arm64 not started yet.
 4. [ ] Rooted Android 16 app: rebuild; test again: start over adb keeps running after Home, restart with one tap. Fix: a changed Downloads
    file stays old in the guest; the guest's volume should be full.

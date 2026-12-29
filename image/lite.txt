@@ -25,7 +25,6 @@ system/etc/init/mdnsd.rc
 system/etc/init/misctrl.rc
 system/etc/init/perfetto.rc
 system/etc/init/profcollectd.rc
-system/etc/init/storaged.rc
 system/etc/init/traced_perf.rc
 system/etc/init/usbd.rc
 system/etc/init/virtual_camera.hal.rc

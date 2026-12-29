@@ -1,5 +1,6 @@
 package com.droidbox.app;
 
+import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.res.AssetFileDescriptor;
@@ -102,10 +103,37 @@ final class Guest {
 
     String refusal() { return "Android did not start.\n"; }
 
+    /** The phone's Downloads are also the guest's, if the user allows it. The engine follows this link. */
+    private void showDownloads() {
+        File link = new File(run, "downloads");
+        link.delete();
+        if (context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+        File d = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS);
+        d.mkdirs();
+        try {
+            Os.symlink(d.getCanonicalPath(), link.getPath());
+        } catch (IOException | ErrnoException e) {
+            Log.w("droidbox", "the guest has its own Downloads", e);
+        }
+    }
+
+    /** What the switch in the developer options sets; the other name is for a computer. */
+    private static String property(String name) {
+        try (InputStream in = new ProcessBuilder("getprop", name).start().getInputStream()) {
+            return new String(in.readAllBytes()).trim();
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    static final String[] PERMISSIONS = {Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE, Manifest.permission.READ_EXTERNAL_STORAGE};
+
     /** Android 12 and later end an app's processes when all apps together have more than 32. */
     boolean limited() {
-        return Build.VERSION.SDK_INT >= 31
-                && !"false".equals(Settings.Global.getString(context.getContentResolver(), "settings_enable_monitor_phantom_procs"));
+        String name = "settings_enable_monitor_phantom_procs", set = Settings.Global.getString(context.getContentResolver(), name);
+        if (set == null || set.isEmpty()) set = property("persist.sys.fflag.override." + name);
+        return Build.VERSION.SDK_INT >= 31 && !"false".equals(set);
     }
 
     private String version() throws IOException {
@@ -265,6 +293,7 @@ final class Guest {
     }
 
     boolean start() {
+        showDownloads();
         try {
             new ProcessBuilder("sh", script.getPath()).redirectErrorStream(true).redirectOutput(log).start().getOutputStream().close();
             for (int i = 0; i < 20 && Native.state() == 0; i++) Thread.sleep(100);

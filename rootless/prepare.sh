@@ -46,6 +46,16 @@ on late-fs
     setprop bpf.progs_loaded 1
 RC
 chmod 644 "$R/system/etc/init/bpfloader.rc"
+# The storage that apps share, without FUSE; see SHARED in engine.c
+sed -i -E '/^ *mount none (\/mnt\/user\/0|\/mnt\/runtime\/default|none) \/storage /d; s/^( *setprop persist\.sys\.fuse) true$/\1 false/; /^ *start console$/d' "$rc/init.rc"
+mkdir -p "$R/storage/emulated" "$R/storage/self"; ln -sfn /storage/emulated/0 "$R/storage/self/primary"
+for f in persist.sys.fuse persist.sys.fflag.override.settings_fuse; do
+    sed -i "/^$f=/d" "$R/system/build.prop"; echo "$f=false" >> "$R/system/build.prop"
+done
+# Sound at full volume, since the phone has a volume of its own
+sed -i '/^ro\.config\.media_vol_default=/d' "$R/system/build.prop"; echo ro.config.media_vol_default=15 >> "$R/system/build.prop"
+# There is no camera for this version yet: no app that then crashes
+rm -rf "$R/system/product/app/Camera2" "$R/system/product/priv-app/Camera2" "$R/system/app/Camera2" "$R/system/priv-app/Camera2"
 # The engine provides these; programs look whether they are there before they open them
 mkdir -p "$R/dev/binderfs"
 for b in binder hwbinder vndbinder; do : > "$R/dev/binderfs/$b"; ln -sfn "/dev/binderfs/$b" "$R/dev/$b"; done
@@ -174,8 +184,9 @@ for a in Bluetooth BluetoothMidiService NfcNci SecureElement PrintSpooler BuiltI
     MusicFX PhotoTable BasicDreams LiveWallpapersPicker StatementService; do
     rm -rf "$R"/system/{app,priv-app,product/app,product/priv-app,system_ext/app,system_ext/priv-app}/$a
 done
+# Settings asks for printing without a look whether there is any
 # System UI of this version does not start without the Wi-Fi feature, which costs nothing: there is no Wi-Fi service behind it
-sed -i -E '/"android\.(hardware\.(bluetooth|nfc|telephony|location|sensor)|software\.(print|backup|managed_users|companion_device_setup))/d' "$R"/vendor/etc/permissions/*.xml
+sed -i -E '/"android\.(hardware\.(bluetooth|nfc|telephony|location|sensor)|software\.(backup|managed_users|companion_device_setup))/d' "$R"/vendor/etc/permissions/*.xml
 sed -i -E '/^(ro\.config\.low_ram|ro\.radio\.noril|dalvik\.vm\.heap(startsize|targetutilization|minfree|maxfree))=/d' "$R/vendor/build.prop" "$R/system/build.prop"
 cat >> "$R/vendor/build.prop" <<'P'
 ro.config.low_ram=true
@@ -185,6 +196,7 @@ dalvik.vm.heaptargetutilization=0.75
 dalvik.vm.heapminfree=512k
 dalvik.vm.heapmaxfree=8m
 persist.traced.enable=0
+media.metrics.enabled=0
 P
 # Fewer idle apps stay in memory
 echo "settings put global activity_manager_constants max_cached_processes=4" >> "$R/system/bin/droidbox-setup"

@@ -16,19 +16,24 @@ import android.os.IBinder;
 public final class GuestService extends Service {
     private static final String STOP = "stop", CHANNEL = "guest";
 
-    static volatile boolean on;
+    static volatile boolean on, ending; // ending: the user asked for it, and has not started the guest again
+
+    static void channel(Context c) {
+        c.getSystemService(NotificationManager.class).createNotificationChannel(
+                new NotificationChannel(CHANNEL, "Android is running", NotificationManager.IMPORTANCE_LOW));
+    }
 
     static void run(Context c) { on = true; c.startForegroundService(new Intent(c, GuestService.class)); }
 
     @Override public int onStartCommand(Intent i, int flags, int id) {
         if (i != null && STOP.equals(i.getAction())) {
+            ending = true;
             new Guest(this).stop();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
         }
-        getSystemService(NotificationManager.class).createNotificationChannel(
-                new NotificationChannel(CHANNEL, "Android is running", NotificationManager.IMPORTANCE_LOW));
+        channel(this);
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class),
                 PendingIntent.FLAG_IMMUTABLE);
         PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, GuestService.class).setAction(STOP),

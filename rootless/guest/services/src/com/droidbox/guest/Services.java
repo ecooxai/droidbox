@@ -37,7 +37,19 @@ public final class Services extends SystemService {
 
     public Services(Context c) { super(c); }
 
-    @Override public void onStart() {}
+    /** Programs that are not there, but that Android looks for each second, or uses without asking whether they are there.
+     *  To each call these answer nothing, which is read as 0, an empty list or no object. */
+    @Override public void onStart() {
+        for (String name : new String[] {"storaged", "usb"}) {
+            try {
+                Class<?> m = Class.forName("android.os.ServiceManager");
+                if (m.getMethod("checkService", String.class).invoke(null, name) == null)
+                    m.getMethod("addService", String.class, android.os.IBinder.class).invoke(null, name, new android.os.Binder());
+            } catch (ReflectiveOperationException e) {
+                Log.w(TAG, name, e);
+            }
+        }
+    }
 
     @Override public void onBootPhase(int phase) {
         if (phase == PHASE_THIRD_PARTY_APPS_CAN_START) {

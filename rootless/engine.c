@@ -110,6 +110,8 @@ static char *number(char *p, unsigned v) {
 
 static char g_engine[512], g_root[256], g_exe[PATH];
 static size_t g_root_len;
+static char g_downloads[256]; /* the phone's folder of that name, or empty */
+static size_t g_downloads_len;
 static unsigned g_host_uid;
 static unsigned g_id[6]; /* real, effective, saved user; the same for the group */
 
@@ -130,11 +132,25 @@ static int of_host(const char *g) {
     if (starts(g, "/dev/")) for (size_t i = 0; i < NELEM(g_host_devices); i++) if (in(g, g_host_devices[i])) return 1;
     return 0;
 }
+/* The storage that apps share needs FUSE elsewhere. Here it is the folder behind it, and Download in it the phone's own */
+#define SHARED "/storage/emulated"
+#define DOWNLOADS SHARED "/0/Download"
+#define MEDIA "/data/media"
+static const char *in_downloads(const char *g) {
+    if (!g_downloads_len) return NULL;
+    if (in(g, DOWNLOADS)) return g + sizeof(DOWNLOADS) - 1;
+    return in(g, MEDIA "/0/Download") ? g + sizeof(MEDIA "/0/Download") - 1 : NULL;
+}
 /* Where a guest path without links is on the phone */
 static int host_path(const char *g, char *out) {
     size_t n = 0;
-    if (!of_host(g)) {
+    const char *own = in_downloads(g);
+    if (own) {
+        memcpy(out, g_downloads, n = g_downloads_len);
+        g = own;
+    } else if (!of_host(g)) {
         memcpy(out, g_root, n = g_root_len);
+        if (in(g, SHARED)) { memcpy(out + n, MEDIA, sizeof(MEDIA) - 1); n += sizeof(MEDIA) - 1; g += sizeof(SHARED) - 1; }
         if (in(g, "/apex")) { memcpy(out + n, "/system", 7); n += 7; }
     }
     size_t l = len(g);
@@ -144,9 +160,21 @@ static int host_path(const char *g, char *out) {
     return 0;
 }
 /* The other way round, in place. Returns the new length. */
+static size_t shown_as(char *h, size_t n, size_t cut, const char *as) { /* the first CUT letters of H become AS */
+    size_t l = len(as);
+    if (n - cut + l >= PATH) return n;
+    if (l > cut) for (size_t i = n; i-- > cut;) h[i - cut + l] = h[i];
+    else for (size_t i = cut; i < n; i++) h[i - cut + l] = h[i];
+    memcpy(h, as, l);
+    return n - cut + l;
+}
 static size_t guest_path(char *h, size_t n) {
+    if (g_downloads_len && n >= g_downloads_len && starts(h, g_downloads) && (n == g_downloads_len || h[g_downloads_len] == '/'))
+        return shown_as(h, n, g_downloads_len, DOWNLOADS);
     if (n < g_root_len || !starts(h, g_root) || (n > g_root_len && h[g_root_len] != '/')) return n;
     size_t cut = g_root_len;
+    size_t media = cut + sizeof(MEDIA) - 1;
+    if (n >= media && starts(h + cut, MEDIA) && (n == media || h[media] == '/')) return shown_as(h, n, media, SHARED);
     if (n >= cut + 12 && starts(h + cut, "/system/apex")) cut += 7;
     memcpy(h, h + cut, n -= cut);
     if (!n) h[n++] = '/';
@@ -343,7 +371,8 @@ static const short g_ignored[] = {__NR_umount2, __NR_setgroups, __NR_capset, __N
 static const short g_tried[] = {__NR_setpriority, __NR_prlimit64, __NR_sched_setscheduler, __NR_sched_setparam, __NR_sched_setattr, __NR_ioprio_set,
     __NR_mlockall};
 /* prctl's options that need a privilege; and seccomp, as filters of the guest would not know the engine */
-static const short g_prctl[] = {PR_CAPBSET_DROP, PR_SET_SECUREBITS, PR_CAP_AMBIENT, PR_SET_SECCOMP};
+static const short g_prctl[] = {PR_CAPBSET_DROP, PR_SET_SECUREBITS, PR_CAP_AMBIENT, PR_SET_SECCOMP,
+    PR_SET_DUMPABLE /* the app could not see that such a process is the guest's, and end it */};
 static const short g_other[] = {__NR_mount, __NR_fchownat, __NR_readlinkat, __NR_getcwd, __NR_execve, __NR_execveat, __NR_renameat, __NR_renameat2,
     __NR_linkat, __NR_fstat, __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid, __NR_getresuid, __NR_getresgid, __NR_setuid,
     __NR_setgid, __NR_setreuid, __NR_setregid, __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid, __NR_capget, __NR_bind,
@@ -683,7 +712,7 @@ static __attribute__((noinline)) long path_call(const struct path_call *c, long 
         a[(int)c->path] = (long)out;
         if (c->dir >= 0) a[(int)c->dir] = AT_FDCWD;
         if (c->nr == __NR_mknodat && ((a[2] & 0170000) == 0020000 || (a[2] & 0170000) == 0060000)) a[2] = 0100000 | (a[2] & 0777), a[3] = 0;
-        int made = g_id[1] && (c->nr == __NR_mkdirat || (c->nr == __NR_openat && (flags & O_CREAT))) && starts(g, "/data/") &&
+        int made = g_id[1] && (c->nr == __NR_mkdirat || (c->nr == __NR_openat && (flags & O_CREAT))) && (starts(g, "/data/") || starts(g, SHARED "/")) &&
                    CALL(faccessat, AT_FDCWD, out, 0) == -ENOENT;
         if (c->nr == __NR_openat && same(g, "/proc/pressure/memory")) { /* apps may not watch it: a pipe that stays silent */
             memcpy(out, g_root, g_root_len);
@@ -954,6 +983,13 @@ __attribute__((used)) _Noreturn void begin(unsigned long *sp) {
     copy(g_engine, argv[0], sizeof(g_engine));
     copy(g_root, argv[2], sizeof(g_root));
     g_root_len = len(g_root);
+    static char link[PATH];
+    copy(link, g_root, 256);
+    memcpy(link + g_root_len, "/dev/droidbox/downloads", 24); /* a link that the app makes */
+    long l = CALL(readlinkat, AT_FDCWD, link, g_downloads, sizeof(g_downloads) - 1);
+    /* a name can only get shorter where the guest's is put in its place; see guest_path */
+    g_downloads_len = l >= (long)sizeof(DOWNLOADS) - 1 ? (size_t)l : 0;
+    g_downloads[g_downloads_len] = 0;
     g_host_uid = CALL(getuid);
     if (!first) {
         const char *p = argv[3];

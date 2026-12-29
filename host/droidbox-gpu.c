@@ -386,7 +386,9 @@ static int allocate(struct client *k, const struct dbx_gpu_request *q, struct db
     if (fd < 0) AHardwareBuffer_release(ahb);
     /* Some drivers tell no size (the emulator's). The guest only wants one that fits; the whole buffer is imported. */
     if (!r->vram_size) r->vram_size = ((uint64_t)q->width * q->height * (f.bytes > 4 ? f.bytes : 4) + 4095) & ~4095ull;
-    r->vram_type = f.bytes ? 0 : DBX_VRAM_AS_RGBA;
+    /* The renderer finds the memory type for the import itself. Programs may insist on one of the GPU's own memory (Dawn) */
+    int type = memory_type(~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    r->vram_type = (uint32_t)(type < 0 ? 0 : type) | (f.bytes ? 0 : DBX_VRAM_AS_RGBA);
     return fd;
 }
 #else
