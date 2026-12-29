@@ -37,3 +37,28 @@ chmod 644 "$R/system/etc/init/bpfloader.rc"
 # The engine provides these; programs look whether they are there before they open them
 mkdir -p "$R/dev/binderfs"
 for b in binder hwbinder vndbinder; do : > "$R/dev/binderfs/$b"; ln -sfn "/dev/binderfs/$b" "$R/dev/$b"; done
+# init would show the linker's settings through a bind mount, which there is none of: write them where they are looked for
+rm -rf "$R"/linkerconfig/*
+sed -i -E 's#(linkerconfig --target) /linkerconfig/bootstrap$#\1 /linkerconfig#; s#^( *chmod 644) /linkerconfig/bootstrap/#\1 /linkerconfig/#; s#^( *copy) /linkerconfig/bootstrap/#\1 /linkerconfig/#; /mount none .*linkerconfig/d' "$rc/init.rc"
+# Services that cannot work here are not started: 32-bit ones, and those for hardware, kernel events and the phone network
+off=" ueventd wificond vendor.wifi_hal_legacy vendor.ril-daemon vendor.sensors-hal-2-1-mock lmkd traced traced_probes traced_perf heapprofd usbd
+ vendor.bluetooth-1-1 vendor.gnss-2-1 vendor.power.stats-hal-1-0-mock iorapd mdnsd incidentd storaged "
+for f in "$R"/system/etc/init/*.rc "$rc"/*.rc "$R"/vendor/etc/init/*.rc "$R"/vendor/etc/init/hw/*.rc "$R"/system/apex/*/etc/*.rc; do
+    [ -f "$f" ] || continue
+    names=
+    while read -r _ name program _; do
+        p=$R${program/#\/apex/\/system\/apex}
+        class=$([ -f "$p" ] && od -An -tu1 -j4 -N1 "$p" | tr -d ' ' || echo 0)
+        if [ "$class" = 1 ] || [[ "$off" =~ [[:space:]]"$name"[[:space:]] ]]; then names+=" $name "; fi
+    done < <(grep -E '^service ' "$f")
+    [ -n "$names" ] || continue
+    awk -v names="$names" '{ print } $1 == "service" && index(names, " " $2 " ") { print "    disabled # by droidbox" }' \
+        <(grep -v '# by droidbox$' "$f") > "$f.new"
+    cat "$f.new" > "$f"; rm "$f.new"
+done
+# netd talks to these through a pipe and gives up without an answer; the phone has its own firewall
+for t in iptables-restore ip6tables-restore; do
+    rm -f "$R/system/bin/$t"
+    printf '%s\n' '#!/system/bin/sh' 'while read -r l; do case $l in "#PING") echo PING ;; esac; done' > "$R/system/bin/$t"
+    chmod 755 "$R/system/bin/$t"
+done

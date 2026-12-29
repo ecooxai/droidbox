@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /* droidbox's engine for phones without root.
  *
  * Runs a guest program inside an ordinary app. The guest's file system is a folder of the app. A seccomp filter turns
@@ -346,6 +347,62 @@ static const short g_other[] = {__NR_fchownat, __NR_readlinkat, __NR_getcwd, __N
 
 struct k_sigaction { void *handler; unsigned long flags; void *restorer; unsigned long mask; };
 
+/* Who each guest process says it is, by its number, for those that ask about the other end of a socket. An entry counts
+   only for the process that began at that time; one that was forked and changed nothing is what its parent is. */
+struct who { u32 uid, gid; u64 since; };
+#define PIDS (1 << 22)
+static struct who *g_who;
+
+static u64 process_stat(u32 pid, u32 *parent) {
+    char p[40] = "/proc/", b[512], *q = b;
+    char *e = number(p + 6, pid);
+    memcpy(e, "/stat", 6);
+    long fd = CALL(openat, AT_FDCWD, p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    long n = CALL(read, fd, b, sizeof(b) - 1);
+    CALL(close, fd);
+    if (n <= 0) return 0;
+    b[n] = 0;
+    for (long i = 0; i < n; i++) if (b[i] == ')') q = b + i; /* the name may hold spaces */
+    u64 v = 0;
+    for (int field = 2; *q && field < 22; field++) {
+        while (*q && *q != ' ') q++;
+        while (*q == ' ') q++;
+        if (field == 3 || field == 21) for (v = 0; *q >= '0' && *q <= '9'; q++) v = v * 10 + *q - '0';
+        if (field == 3) *parent = v;
+    }
+    return v;
+}
+static void tell_ids(void) {
+    u32 pid = CALL(getpid), parent;
+    if (g_who && pid < PIDS) g_who[pid] = (struct who){g_id[1], g_id[4], process_stat(pid, &parent)};
+}
+static void open_ids(void) {
+    char p[sizeof(g_root) + 16];
+    memcpy(p, g_root, g_root_len);
+    memcpy(p + g_root_len, "/dev/.who", 10);
+    long fd = CALL(openat, AT_FDCWD, p, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    CALL(ftruncate, fd, PIDS * sizeof(struct who)); /* takes only the space of what is written */
+    long m = CALL(mmap, 0, PIDS * sizeof(struct who), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CALL(close, fd);
+    if (!FAILED(m)) g_who = (void *)m;
+    tell_ids();
+}
+static long peer_ids(long *a) {
+    long r = CALL(getsockopt, a[0], a[1], a[2], a[3], a[4]);
+    if (r || !g_who || *(u32 *)a[4] < sizeof(struct ucred)) return r;
+    struct ucred *c = (void *)a[3];
+    if (c->uid != g_host_uid) return 0; /* not of the guest */
+    u32 pid = c->pid, parent = 0;
+    for (int up = 0; up < 8 && pid > 0 && pid < PIDS; up++, pid = parent) {
+        struct who w = g_who[pid];
+        u64 since = process_stat(pid, &parent);
+        if (w.since && (w.since == since || !since)) { c->uid = w.uid; c->gid = w.gid; return 0; }
+        if (!since) return 0;
+    }
+    return 0;
+}
 static void set_ids(unsigned *id, long r, long e, long s) {
     if ((int)r != -1) id[0] = r;
     if ((int)e != -1) id[1] = e;
@@ -489,6 +546,7 @@ static long handle(long nr, long *a, ucontext_t *uc) {
     case __NR_ioctl: return binder_ioctl(a);
     case __NR_bind: case __NR_connect: return socket_call(nr, a[0], (void *)a[1], a[2]);
     case __NR_getsockname: case __NR_getpeername: return socket_name_call(nr, a);
+    case __NR_getsockopt: return peer_ids(a);
     case __NR_getuid: return g_id[0];
     case __NR_geteuid: return g_id[1];
     case __NR_getgid: return g_id[3];
@@ -496,12 +554,12 @@ static long handle(long nr, long *a, ucontext_t *uc) {
     case __NR_getresuid: case __NR_getresgid:
         for (int i = 0; i < 3; i++) *(unsigned *)a[i] = g_id[i + (nr == __NR_getresgid ? 3 : 0)];
         return 0;
-    case __NR_setuid: set_ids(g_id, a[0], a[0], a[0]); return 0;
-    case __NR_setgid: set_ids(g_id + 3, a[0], a[0], a[0]); return 0;
-    case __NR_setreuid: set_ids(g_id, a[0], a[1], a[1]); return 0;
-    case __NR_setregid: set_ids(g_id + 3, a[0], a[1], a[1]); return 0;
-    case __NR_setresuid: set_ids(g_id, a[0], a[1], a[2]); return 0;
-    case __NR_setresgid: set_ids(g_id + 3, a[0], a[1], a[2]); return 0;
+    case __NR_setuid: set_ids(g_id, a[0], a[0], a[0]); tell_ids(); return 0;
+    case __NR_setgid: set_ids(g_id + 3, a[0], a[0], a[0]); tell_ids(); return 0;
+    case __NR_setreuid: set_ids(g_id, a[0], a[1], a[1]); tell_ids(); return 0;
+    case __NR_setregid: set_ids(g_id + 3, a[0], a[1], a[1]); tell_ids(); return 0;
+    case __NR_setresuid: set_ids(g_id, a[0], a[1], a[2]); tell_ids(); return 0;
+    case __NR_setresgid: set_ids(g_id + 3, a[0], a[1], a[2]); tell_ids(); return 0;
     case __NR_setfsuid: return g_id[1];
     case __NR_setfsgid: return g_id[4];
     case __NR_capget: /* everything, for the guest's root */
@@ -544,6 +602,14 @@ static void install_filter(void) {
     ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl, 0, 2 * NELEM(g_prctl) + 2));
     ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[0])));
     for (size_t i = 0; i < NELEM(g_prctl); i++) TRAP(g_prctl[i]);
+    ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    /* Who is on the other end of a socket */
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getsockopt, 0, 6));
+    ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[1])));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SOL_SOCKET, 0, 3));
+    ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[2])));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SO_PEERCRED, 0, 1));
+    ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
     ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     /* Binder: its ioctls, and the kind of mmap that only its library does */
     ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 0, 4));
@@ -588,6 +654,7 @@ __attribute__((used)) _Noreturn void begin(unsigned long *sp) {
     unsigned long bit = SYSBIT;
     CALL(rt_sigaction, SIGSYS, &s, 0, 8);
     CALL(rt_sigprocmask, SIG_UNBLOCK, &bit, 0, 8);
+    open_ids();
     if (first) {
         binder_start();
         install_filter();
