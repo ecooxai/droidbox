@@ -49,6 +49,8 @@ chmod 644 "$R/system/etc/init/bpfloader.rc"
 # The engine provides these; programs look whether they are there before they open them
 mkdir -p "$R/dev/binderfs"
 for b in binder hwbinder vndbinder; do : > "$R/dev/binderfs/$b"; ln -sfn "/dev/binderfs/$b" "$R/dev/$b"; done
+: > "$R/dev/ion" # shared memory for codecs, by the engine
+sed -i '/setprop debug.stagefright.ccodec 0/d' "$R/vendor/etc/init/redroid.common.rc" # the older codecs are 32-bit only
 # init would show the linker's settings through a bind mount, which there is none of: write them where they are looked for
 rm -rf "$R"/linkerconfig/*
 sed -i -E 's#(linkerconfig --target) /linkerconfig/bootstrap$#\1 /linkerconfig#; s#^( *chmod 644) /linkerconfig/bootstrap/#\1 /linkerconfig/#; s#^( *copy) /linkerconfig/bootstrap/#\1 /linkerconfig/#; /mount none .*linkerconfig/d' "$rc/init.rc"

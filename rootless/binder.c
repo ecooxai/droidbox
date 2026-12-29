@@ -750,7 +750,10 @@ static long binder_mmap(long *a) {
 
 static long binder_ioctl(long *a) {
     int s = binder_slot(a[0]);
-    if (s < 0) return CALL(ioctl, a[0], a[1], a[2]);
+    if (s < 0) {
+        long r = CALL(ioctl, a[0], a[1], a[2]);
+        return r == -ENOTTY && (u32)a[1] == _IOW('b', 0, u64) ? 0 : r; /* the caches of an ion buffer: ordinary memory needs nothing */
+    }
     u32 me = g_open[s].proc, tid = CALL(gettid), t;
     void *arg = (void *)a[2];
     long r = 0;

@@ -711,6 +711,29 @@ static __attribute__((noinline)) long path_call(const struct path_call *c, long 
     return r;
 }
 
+/* Android 11's codecs take their buffers from /dev/ion, which newer kernels no longer have. Here that is an empty file,
+   and a buffer is ordinary shared memory. */
+static long ion_ioctl(long *a) {
+    struct { u64 size; u32 heaps, flags, fd, unused; } *new = (void *)a[2];
+    struct { u32 count, unused; u64 heaps, unused2; } *query = (void *)a[2];
+    if ((u32)a[1] == _IOWR('I', 0, *new)) {
+        long fd = CALL(memfd_create, "ion", MFD_CLOEXEC);
+        if (fd < 0) return fd;
+        long bad = CALL(ftruncate, fd, (new->size + 4095) & ~4095ul);
+        if (bad) { CALL(close, fd); return bad; }
+        new->fd = fd;
+        return 0;
+    }
+    if ((u32)a[1] == _IOWR('I', 8, *query)) {
+        struct { char name[32]; u32 type, id, unused[3]; } *heap = (void *)query->heaps;
+        if (heap && query->count) { memset(heap, 0, sizeof(*heap)); memcpy(heap->name, "ion_system_heap", 16); }
+        query->count = 1;
+        return 0;
+    }
+    if ((u32)a[1] == _IOWR('I', 1, int)) return -ENOTTY; /* only the oldest kind has it, which is how it is told apart */
+    return CALL(ioctl, a[0], a[1], a[2]);
+}
+
 static long signal_action(long *a) {
     const struct k_sigaction *new = (void *)a[1];
     if (a[0] == SIGSYS) { if (a[2]) memset((void *)a[2], 0, sizeof(*new)); return 0; }
@@ -810,7 +833,7 @@ static long handle(long nr, long *a, ucontext_t *uc) {
     case __NR_renameat: a[4] = 0; return two_paths(__NR_renameat, a);
     case __NR_renameat2: case __NR_linkat: return two_paths(nr, a);
     case __NR_mmap: return binder_mmap(a);
-    case __NR_ioctl: return binder_ioctl(a);
+    case __NR_ioctl: return (a[1] & 0xff00) == 'I' << 8 ? ion_ioctl(a) : binder_ioctl(a);
     case __NR_sendmsg: case __NR_sendto: case __NR_writev: return send_call(nr, a);
     case __NR_socket: return new_socket(a);
     case __NR_bind: case __NR_connect: return socket_call(nr, a[0], (void *)a[1], a[2]);
@@ -897,11 +920,12 @@ static void install_filter(void) {
     ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0));
     ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
     ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
-    /* Binder: its ioctls, and the kind of mmap that only its library does */
-    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 0, 4));
+    /* Binder and ion: their ioctls, and the kind of mmap that only its library does */
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 0, 5));
     ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[1])));
     ADD(BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xff00));
-    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 'b' << 8, 0, 6));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 'b' << 8, 1, 0));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 'I' << 8, 0, 6));
     ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
     ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap, 0, 4));
     ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[3])));
