@@ -2,7 +2,6 @@ package com.droidbox.app;
 
 import android.Manifest;
 import android.content.Context;
-import android.content.pm.PackageInfo;
 import android.content.res.AssetFileDescriptor;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
@@ -136,19 +135,21 @@ final class Guest {
         return Build.VERSION.SDK_INT >= 31 && !"false".equals(set);
     }
 
+    /** Names the Android in the APK; an APK for development has none and uses what an earlier one unpacked. */
     private String version() throws IOException {
-        try {
-            PackageInfo p = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
-            return p.getLongVersionCode() + " " + p.lastUpdateTime;
-        } catch (Exception e) {
-            throw new IOException(e);
+        try (InputStream in = context.getAssets().open("root.id")) {
+            return new String(in.readAllBytes());
+        } catch (java.io.FileNotFoundException e) {
+            return null;
         }
     }
 
-    /** Unpacks Android out of the APK, after installing and after each update of the app; what the guest has stored stays. */
+    /** Unpacks Android out of the APK, after installing and after an update that has another one; what the guest has stored stays. */
     void install(Progress progress) throws IOException {
         File mark = new File(files, "version"), fresh = new File(files, "n");
         String now = version();
+        if (now == null && root.exists()) return;
+        if (now == null) throw new IOException("this APK has no Android inside");
         if (mark.exists() && now.equals(new String(Files.readAllBytes(mark.toPath())))) return;
         mark.delete();
         kill();

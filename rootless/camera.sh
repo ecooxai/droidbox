@@ -10,7 +10,11 @@ if [ "$DBX_ARCH" = arm64 ]; then
 else # that image has a 32-bit one as well
     [ -f "$O/camera/cameraserver" ] || "$DBX_REPO/rootless/camera_server.sh" "$R"
     cp "$O/camera/cameraserver" "$R/system/bin/"; cp "$O"/camera/*.so "$R/system/lib64/"
-    chmod 755 "$R/system/bin/cameraserver"; chmod 644 "$R"/system/lib64/*camera*.so "$R"/system/lib64/lib{exif,yuv}.so
+    # The media server likewise: it plays and records files for apps
+    [ -f "$O/media/mediaserver" ] || "$DBX_REPO/rootless/media_server.sh" "$R"
+    cp "$O/media/mediaserver" "$R/system/bin/"; cp "$O"/media/*.so "$R/system/lib64/"
+    chmod 644 "$R"/system/lib64/{libmediaplayerservice,android.hardware.cas*}.so
+    chmod 755 "$R"/system/bin/{camera,media}server; chmod 644 "$R"/system/lib64/*camera*.so "$R"/system/lib64/lib{exif,yuv}.so
 fi
 # An app may not raise this limit, and init gives up on a service when that fails
 sed -i "/rlimit rtprio/d" "$R/system/etc/init/cameraserver.rc"

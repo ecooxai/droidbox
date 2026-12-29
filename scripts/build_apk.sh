@@ -1,6 +1,7 @@
 #!/bin/bash
 # build_apk.sh [root [lite]]: the app for Android phones, with the guest's root inside. Needs build_android.sh's results.
 # build_apk.sh noroot [lite]: the app that needs no root, with Android 11 from rootless/build_root.sh.
+# DBX_DEV=1 leaves the no-root Android out, to update an installed app quickly, and lets run-as and debuggers in.
 # DBX_ARCH picks the phone's processor; DBX_KEYSTORE a signing key (default: one of the work directory, made once).
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
@@ -9,7 +10,7 @@ NDK=${ANDROID_NDK:-$SDK/ndk/28.2.13676358}
 A=$DBX_REPO/android/app; W=$DBX_WORK/android/$DBX_ARCH
 KIND=${1:-root}; NAME=droidbox${2:+-$2}-android-$DBX_ARCH; API=34; GUEST=$A/src/com/droidbox/app/Guest.java
 if [ "$KIND" = noroot ]; then
-    NAME=droidbox-noroot${2:+-$2}-android-$DBX_ARCH; API=30; GUEST=$DBX_REPO/rootless/app/src/com/droidbox/app/Guest.java
+    NAME=droidbox-noroot${2:+-$2}-android-$DBX_ARCH${DBX_DEV:+-dev}; API=30; GUEST=$DBX_REPO/rootless/app/src/com/droidbox/app/Guest.java
     ROOT=$DBX_WORK/rootless/$DBX_ARCH/root${2:+-$2}
     [ -d "$ROOT" ] || { echo "$ROOT is missing: rootless/build_root.sh $*" >&2; exit 1; }
 fi
@@ -47,6 +48,7 @@ if [ "$KIND" = noroot ]; then
     sed -i 's/minSdkVersion="[0-9]*"/minSdkVersion="'$API'"/; s/targetSdkVersion="[0-9]*"/targetSdkVersion="28"/; s/android:label="droidbox"/android:label="droidbox 11"/
         s#^    <uses-permission android:name="android.permission.CAMERA" />#&\n    <uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />#' "$O/AndroidManifest.xml"
     rename=(--rename-manifest-package com.droidbox.noroot)
+    [ -z "${DBX_DEV:-}" ] || rename+=(--debug-mode)
 else
     cp "$W/droidbox-enter" "$O/root/lib/$ABI/libdroidbox-enter.so"
 fi
@@ -57,10 +59,13 @@ fi
 javac -Xlint:-options --release 17 -cp "$JAR" -d "$O/classes" "$O"/gen/com/droidbox/app/R.java "$GUEST" "$A"/src/com/droidbox/app/{MainActivity,GuestService,Native}.java
 "$T/d8" --release --min-api $API --lib "$JAR" --output "$O/root" $(find "$O/classes" -name '*.class')
 mkdir "$O/root/assets"
-if [ "$KIND" = noroot ]; then
+if [ "$KIND" = noroot ] && [ -n "${DBX_DEV:-}" ]; then
+    echo dev > "$O/root/assets/dev"
+elif [ "$KIND" = noroot ]; then
     (cd "$ROOT" && find . -mindepth 1 \( -type f -o -type d -o -type l \) \( -path './data/*' -o -path './dev/droidbox/*' -o -path './dev/socket/*' -o -path './dev/__properties__*' -o -path './dev/.*' \) -prune \
         -o \( -type f -o -type d -o -type l \) -printf '%P\0' | sort -z |
         tar -c --format=gnu --no-recursion --hard-dereference --owner=0 --group=0 --mtime=@0 --null -T -) | { command -v pigz >/dev/null && pigz -9 || gzip -6; } > "$O/root/assets/root.tgz"
+    sha256sum < "$O/root/assets/root.tgz" | cut -c1-64 > "$O/root/assets/root.id"
 else
     ln "$W/root${2:+-$2}.img" "$O/root/assets/root.img"
 fi

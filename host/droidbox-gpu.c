@@ -707,20 +707,10 @@ static int start_vulkan(void) {
 }
 
 #ifdef __ANDROID__
-/* Can guest programs map the memory that this phone's driver gives the renderer? See dbx_fd_of_memory. */
-static int can_share(void) {
-    VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    const size_t size = 1 << 20;
-    int type = memory_type(~0u, want), state = -1;
-    VkMemoryAllocateInfo a = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, size, (uint32_t)type};
-    VkDeviceMemory mem;
-    void *p;
-    uint64_t at;
-    if (type < 0 || vkAllocateMemory(g_dev, &a, NULL, &mem) || vkMapMemory(g_dev, mem, 0, VK_WHOLE_SIZE, 0, &p)) return 0;
-    volatile uint32_t *v = p;
+/* Does another process see the memory at V in the file FD, and the other way round? Closes FD. */
+static int shared_with_child(volatile uint32_t *v, int fd, uint64_t at, size_t size) {
+    int state = -1;
     v[0] = 0x12345678;
-    int fd = dbx_fd_of_memory(p, size, &at);
-    if (fd < 0) return 0;
     pid_t child = fork();
     if (!child) {
         uint64_t delta = at & (sysconf(_SC_PAGESIZE) - 1);
@@ -731,6 +721,29 @@ static int can_share(void) {
     }
     close(fd);
     return child > 0 && waitpid(child, &state, 0) == child && !state && v[0] == 0x9abcdef0;
+}
+
+/* Can guest programs map the memory that the renderer gives them? It takes the same two ways: see droidbox_mapfd.h. */
+static int can_share(void) {
+    VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const size_t size = 1 << 20;
+    int type = memory_type(~0u, want), fd;
+    VkMemoryAllocateInfo a = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, size, (uint32_t)type};
+    VkDeviceMemory mem;
+    void *p;
+    uint64_t at;
+    if (type < 0 || vkAllocateMemory(g_dev, &a, NULL, &mem) || vkMapMemory(g_dev, mem, 0, VK_WHOLE_SIZE, 0, &p)) return 0;
+    if ((fd = dbx_fd_of_memory(p, size, &at)) >= 0) return shared_with_child(p, fd, at, size);
+
+    AHardwareBuffer *b = dbx_buffer_for_memory(size);
+    VkAndroidHardwareBufferPropertiesANDROID has = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID get =
+        (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)vkGetDeviceProcAddr(g_dev, "vkGetAndroidHardwareBufferPropertiesANDROID");
+    if (!b || !get || get(g_dev, b, &has) || (type = memory_type(has.memoryTypeBits, want)) < 0) return 0;
+    VkImportAndroidHardwareBufferInfoANDROID from = {VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, NULL, b};
+    a = (VkMemoryAllocateInfo){VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &from, has.allocationSize, (uint32_t)type};
+    if (vkAllocateMemory(g_dev, &a, NULL, &mem) || vkMapMemory(g_dev, mem, 0, VK_WHOLE_SIZE, 0, &p)) return 0;
+    return (fd = dbx_fd_of_buffer(b, size)) >= 0 && shared_with_child(p, fd, 0, size);
 }
 
 static int check(void) {
