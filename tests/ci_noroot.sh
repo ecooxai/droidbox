@@ -13,7 +13,8 @@ i=$(ip -4 route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)
 procs() { for p in /proc/[0-9]*; do [ "$(readlink "$p/exe" 2>/dev/null)" = "$W/engine" ] && echo "${p#/proc/}"; done; }
 finish() { local l; l=$(procs); [ -z "$l" ] || kill -9 $l; adb disconnect $D > /dev/null 2>&1; rm -rf "$W"; }
 trap finish EXIT
-(cd "$R" && exec env -i PATH=/system/bin:/vendor/bin SELINUX_STARTED_AT=1 "$W/engine" 0 "$R" /system/bin/init init second_stage androidboot.hardware=redroid \
+# The zygote ends itself over files it does not know, such as a pipe of the CI's runner that each program there gets
+(cd "$R" && for f in /proc/self/fd/*; do f=${f##*/}; [ "$f" -le 2 ] || eval "exec $f>&-"; done; exec env -i PATH=/system/bin:/vendor/bin SELINUX_STARTED_AT=1 "$W/engine" 0 "$R" /system/bin/init init second_stage androidboot.hardware=redroid \
     androidboot.redroid_width=720 androidboot.redroid_height=1280 androidboot.redroid_dpi=320 androidboot.redroid_gpu_mode=guest) > "$O/init.txt" 2>&1 &
 t0=$SECONDS; g() { timeout 60 adb -s $D shell "$@" | tr -d '\r'; }
 until [ "$(timeout 5 adb connect $D > /dev/null 2>&1; timeout 5 adb -s $D shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] || [ $((SECONDS - t0)) -gt 180 ]; do sleep 1; done
