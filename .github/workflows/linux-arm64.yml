@@ -16,8 +16,10 @@ jobs:
       - name: Install what the README asks for
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq zstd "linux-modules-extra-$(uname -r)" libsdl2-2.0-0 libpulse0 libyuv0 \
+          sudo apt-get install -yq zstd libsdl2-2.0-0 libpulse0 libyuv0 \
             libturbojpeg libvulkan1 mesa-vulkan-drivers libepoxy0 libgbm1 xvfb pulseaudio x11-apps imagemagick adb
+          sudo apt-get install -yq "linux-modules-extra-$(uname -r)" || echo "no such package for this kernel"
+          modinfo binder_linux | head -3; grep -E "ANDROID_BINDER|EROFS|ASHMEM" "/boot/config-$(uname -r)" || true
       - name: Get the package
         run: |
           mkdir pkg && gh release download "$(cat tests/ci_release)" -p 'droidbox-linux-arm64.tar' -O - | tar x -C pkg --strip-components=1
