@@ -1,6 +1,6 @@
 /* droidbox-enter: runs the guest Android on the kernel of the Android phone it is on. Needs root.
  *
- * usage: droidbox-enter ROOTFS DATA RUN_DIR [androidboot.NAME=VALUE...]
+ * usage: droidbox-enter ROOT_IMAGE DATA RUN_DIR [androidboot.NAME=VALUE...]
  *
  * What Docker does on Linux, for kernels as phones have them: no pid and no user namespaces. The guest therefore
  * sees the host's processes, and must be kept from restarting the host, changing its settings or its cgroups.
@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <linux/loop.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -19,13 +20,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/system_properties.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #define NAME "droidbox"
@@ -287,11 +291,168 @@ static void own_settings(void) {
     }
 }
 
+/* The phone's Download folder is also the guest's. Both keep such files under the same user and group, media_rw. It is
+ * mounted in the guest's view only: whoever deletes the guest's data from outside finds an empty folder there. */
+static void share_downloads(void) {
+    const char *from = getenv("DROIDBOX_DOWNLOADS"); /* another folder, or empty for none */
+    if (!from) from = "/data/media/0/Download";
+    if (!*from) return;
+    static const char *const dirs[] = {"data/media", "data/media/0", "data/media/0/Download"};
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(*dirs); i++)
+        if (!mkdir(dirs[i], 0770) && (chown(dirs[i], 1023, 1023) || chmod(dirs[i], 02770))) die(dirs[i]);
+    if (mount(from, dirs[2], NULL, MS_BIND, NULL) ||
+        mount(NULL, dirs[2], NULL, MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME, NULL))
+        fprintf(stderr, "droidbox-enter: Downloads are not shared: %s: %s\n", from, strerror(errno));
+}
+
+/* Mounts the guest's root, on a loop device that goes away with the mount. */
+static const char *mount_image(const char *image) {
+    static char dir[] = "/mnt/droidbox-root", dev[64];
+    int img = open(image, O_RDONLY | O_CLOEXEC), ctl = open("/dev/loop-control", O_RDWR | O_CLOEXEC), loop = -1;
+    if (img < 0) die(image);
+    /* SELinux lets the kernel read images only from files marked like those of Android's own modules. */
+#define LABEL "u:object_r:apex_data_file:s0"
+    fsetxattr(img, "security.selinux", LABEL, sizeof(LABEL), 0);
+    for (int i = 0; i < 20 && loop < 0; i++) { /* somebody else may take the free one first */
+        int n = ioctl(ctl, LOOP_CTL_GET_FREE);
+        if (n < 0) die("loop device");
+        snprintf(dev, sizeof(dev), "/dev/block/loop%d", n);
+        for (int k = 0; k < 100 && (loop = open(dev, O_RDONLY | O_CLOEXEC)) < 0; k++) usleep(10000);
+        if (loop < 0) die(dev);
+        if (ioctl(loop, LOOP_SET_FD, img)) {
+            close(loop);
+            loop = -1;
+        }
+    }
+    struct loop_info64 info = {.lo_flags = LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR};
+    if (loop < 0 || ioctl(loop, LOOP_SET_STATUS64, &info)) die("loop device");
+    ioctl(loop, LOOP_SET_DIRECT_IO, 1ul); /* not cached twice */
+    mount_or_die("tmpfs", "/mnt", "tmpfs", 0, NULL); /* only seen here; the phone's /mnt is as before */
+    mkdir(dir, 0755);
+    mount_or_die(dev, dir, "erofs", MS_RDONLY | MS_NOATIME, "fscontext=u:object_r:labeledfs:s0,context=" LABEL); /* the guest's modules too */
+    close(loop);
+    close(img);
+    close(ctl);
+    return dir;
+}
+
+/* --- the phone's graphics driver ------------------------------------------------------------ */
+
+static int read_file(const char *p, char *out, size_t size) {
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd < 0 ? -1 : read(fd, out, size - 1);
+    if (fd >= 0) close(fd);
+    out[n > 0 ? n : 0] = 0;
+    return n > 0;
+}
+
+static void copy_file(const char *from, const char *to, mode_t mode) {
+    char buf[65536];
+    int in = open(from, O_RDONLY | O_CLOEXEC), out = open(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (in < 0 || out < 0) die(from);
+    for (ssize_t n; (n = read(in, buf, sizeof(buf))); )
+        if (n < 0 || write(out, buf, n) != n) die(to);
+    close(in);
+    close(out);
+}
+
+/* The name after "@5.0/" of the phone's buffer mapper, from the lists of what its vendor supplies. */
+static int find_mapper(char *name, size_t size) {
+    static const char *dirs[] = {"/vendor/etc/vintf/manifest", "/vendor/etc/vintf", "/odm/etc/vintf/manifest", "/odm/etc/vintf"};
+    static char text[1 << 18];
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(*dirs); i++) {
+        DIR *d = opendir(dirs[i]);
+        for (struct dirent *e; d && (e = readdir(d)); ) {
+            char p[512];
+            if (!strstr(e->d_name, ".xml")) continue;
+            snprintf(p, sizeof(p), "%s/%s", dirs[i], e->d_name);
+            char *at = read_file(p, text, sizeof(text)) ? strstr(text, "<name>mapper</name>") : NULL;
+            if (at) at = strstr(at, "@5.0/");
+            if (!at) continue;
+            size_t n = strcspn(at + 5, "<");
+            snprintf(name, size, "%.*s", (int)n, at + 5);
+            closedir(d);
+            return 1;
+        }
+        if (d) closedir(d);
+    }
+    return 0;
+}
+
+/* The phone's service that allocates graphics buffers: its init script and program go to the guest. */
+static int copy_allocator(const char *to) {
+    static char text[65536];
+    DIR *d = opendir("/vendor/etc/init");
+    int found = 0;
+    for (struct dirent *e; d && !found && (e = readdir(d)); ) {
+        char p[512], program[256];
+        snprintf(p, sizeof(p), "/vendor/etc/init/%s", e->d_name);
+        if (!strstr(e->d_name, ".rc") || !strstr(e->d_name, "allocator") || !read_file(p, text, sizeof(text)) ||
+            sscanf(text, "service %*s %255s", program) != 1 || strncmp(program, "/vendor/bin/hw/", 15))
+            continue;
+        char q[1024];
+        snprintf(q, sizeof(q), "%s/etc/init/%s", to, e->d_name);
+        copy_file(p, q, 0644);
+        snprintf(q, sizeof(q), "%s/bin/hw/%s", to, program + 15);
+        copy_file(program, q, 0755);
+        found = 1;
+    }
+    if (d) closedir(d);
+    return found;
+}
+
+static void device_nodes(const char *dir) { /* the graphics driver's, with the phone's numbers and rights */
+    static const char *names[] = {"kgsl-3d0", "mali", "pvr", "dri", "dma_heap", "ion", "goldfish_", "genlock", "xclipse", "sw_sync"};
+    char p[512], q[512];
+    snprintf(p, sizeof(p), "/dev/%s", dir);
+    DIR *d = opendir(p);
+    for (struct dirent *e; d && (e = readdir(d)); ) {
+        struct stat st;
+        int wanted = *dir != 0;
+        for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) wanted |= !strncmp(e->d_name, names[i], strlen(names[i]));
+        snprintf(p, sizeof(p), "/dev/%s%s%s", dir, *dir ? "/" : "", e->d_name);
+        if (e->d_name[0] == '.' || !wanted || lstat(p, &st)) continue;
+        snprintf(q, sizeof(q), "%s", p + 1);
+        if (S_ISDIR(st.st_mode) && !*dir) {
+            mkdir(q, 0755);
+            device_nodes(e->d_name);
+        } else if (S_ISCHR(st.st_mode)) {
+            if (mknod(q, st.st_mode, st.st_rdev) || chown(q, st.st_uid, st.st_gid)) die(q);
+        }
+    }
+    if (d) closedir(d);
+}
+
+/* Lets the guest use the phone's own driver: nothing translates between an app and the GPU, and the phone can show
+ * the guest's buffers as they are. Needs a phone whose vendor part has the mapper of Android 15 or later. */
+static void phone_graphics(const char *root) {
+    char name[128], o[2048];
+    if (!find_mapper(name, sizeof(name))) {
+        fprintf(stderr, "droidbox-enter: this phone's graphics buffers are of an older kind\n");
+        exit(1);
+    }
+    static const char *dirs[] = {"dev/.vendor", "dev/.vendor/bin", "dev/.vendor/bin/hw", "dev/.vendor/etc",
+                                 "dev/.vendor/etc/init", "dev/.vendor/etc/vintf", "dev/.vendor/etc/vintf/manifest"};
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(*dirs); i++) mkdir(dirs[i], 0755);
+    if (!copy_allocator("dev/.vendor")) die("the phone's graphics allocator");
+    int fd = open("dev/.vendor/etc/init/android.hardware.graphics.allocator@2.0-service.rc", O_CREAT | O_CLOEXEC, 0644);
+    if (fd >= 0) close(fd); /* the guest's own is not started */
+    FILE *f = fopen("dev/.vendor/etc/vintf/manifest/droidbox-graphics.xml", "we");
+    if (!f) die("manifest");
+    fprintf(f, "<manifest version=\"1.0\" type=\"device\">\n"
+               "<hal format=\"aidl\"><name>android.hardware.graphics.allocator</name><version>2</version>"
+               "<fqname>IAllocator/default</fqname></hal>\n"
+               "<hal format=\"native\"><name>mapper</name><fqname>@5.0/%s</fqname></hal>\n</manifest>\n", name);
+    fclose(f);
+    snprintf(o, sizeof(o), "lowerdir=%s/dev/.vendor:%s/vendor", root, root);
+    mount_or_die("overlay", "vendor", "overlay", MS_RDONLY, o);
+    snprintf(o, sizeof(o), "lowerdir=/vendor/lib64:%s/vendor/lib64", root); /* the driver's own libraries first */
+    mount_or_die("overlay", "vendor/lib64", "overlay", MS_RDONLY, o);
+    device_nodes("");
+}
+
 static void enter_root(const char *root, const char *data, const char *run_dir, const char *cmdline) {
     mount_or_die(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
-    mount_or_die(root, root, NULL, MS_BIND, NULL);
-    /* the host mounts /data with nodev, and nosuid would break su */
-    mount_or_die(NULL, root, NULL, MS_REMOUNT | MS_BIND | MS_NOATIME, NULL);
     char filesystems[4096];
     int fd = open("/proc/filesystems", O_RDONLY | O_CLOEXEC);
     ssize_t n = fd < 0 ? 0 : read(fd, filesystems, sizeof(filesystems) - 1);
@@ -301,9 +462,21 @@ static void enter_root(const char *root, const char *data, const char *run_dir, 
     char *s = strstr(filesystems, "nodev\tselinuxfs\n");
     if (s) memmove(s, s + 16, strlen(s + 16) + 1);
 
+    root = mount_image(root);
     if (chdir(root)) die(root);
+    /* The rest of the root is read-only; these are written to, and kept next to the data. */
+    static const char *const kept[] = {"metadata", "cache"};
+    for (size_t i = 0; i < sizeof(kept) / sizeof(*kept); i++) {
+        char p[512];
+        snprintf(p, sizeof(p), "%s-%s", data, kept[i]);
+        mkdir(p, 0771);
+        mount_or_die(p, kept[i], NULL, MS_BIND, NULL);
+        mount_or_die(NULL, kept[i], NULL, MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NODEV, NULL);
+    }
+    mount_or_die("tmpfs", "ipc", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0777");
     mount_or_die(data, "data", NULL, MS_BIND, NULL);
     mount_or_die(NULL, "data", NULL, MS_REMOUNT | MS_BIND | MS_NOATIME | MS_NOSUID | MS_NODEV, NULL);
+    share_downloads();
     mount_or_die("tmpfs", "dev", "tmpfs", MS_NOSUID, "mode=755,size=64m");
     mkdir("dev/pts", 0755);
     mkdir("dev/droidbox", 0755);
@@ -322,6 +495,7 @@ static void enter_root(const char *root, const char *data, const char *run_dir, 
     if (symlink("pts/ptmx", "dev/ptmx")) die("dev/ptmx");
     node("dev/console", 0600, 1, 3);
     loop_devices();
+    if (strstr(cmdline, "redroid_gpu_mode=phone")) phone_graphics(root);
 
     /* From here on: what init's first stage does. It is left out, because it would mount a /proc without the covers. */
     mkdir("dev/socket", 0755);
@@ -360,7 +534,7 @@ static void on_signal(int s) { (void)s; g_stop = 1; }
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: droidbox-enter ROOTFS DATA RUN_DIR [androidboot.NAME=VALUE...]\n");
+        fprintf(stderr, "usage: droidbox-enter ROOT_IMAGE DATA RUN_DIR [androidboot.NAME=VALUE...]\n");
         return 2;
     }
     /* Whatever the caller left open (adb's shell leaves a socket) would reach every process of the guest, and its
@@ -387,6 +561,17 @@ int main(int argc, char **argv) {
         size_t n = snprintf(cmdline, sizeof(cmdline), "qemu=1 androidboot.hardware=redroid");
         for (int i = 4; i < argc && n < sizeof(cmdline); i++)
             n += snprintf(cmdline + n, sizeof(cmdline) - n, " %s", argv[i]);
+        /* What the phone's driver goes by; gpu_config.sh sets the first two. */
+        static const char *const props[][2] = {
+            {"ro.hardware.egl", "phone_egl"}, {"ro.hardware.vulkan", "phone_vulkan"},
+            {"ro.boot.hardware.gltransport", "hardware.gltransport"},
+            {"ro.boot.qemu.gltransport.name", "qemu.gltransport.name"},
+            {"ro.boot.qemu.gltransport.drawFlushInterval", "qemu.gltransport.drawFlushInterval"}};
+        for (size_t i = 0; i < sizeof(props) / sizeof(*props) && n < sizeof(cmdline); i++) {
+            char v[PROP_VALUE_MAX];
+            if (__system_property_get(props[i][0], v) > 0)
+                n += snprintf(cmdline + n, sizeof(cmdline) - n, " androidboot.%s=%s", props[i][1], v);
+        }
         umask(0);
         enter_root(argv[1], argv[2], argv[3], cmdline);
         umask(022);
@@ -394,13 +579,9 @@ int main(int argc, char **argv) {
         prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); /* what being process 1 does otherwise */
         int null = open("/dev/null", O_RDWR | O_CLOEXEC);
         for (int i = 0; i < 3; i++) dup2(null, i);
-        char **a = calloc(argc + 4, sizeof(*a));
-        int k = 0;
-        a[k++] = "/init";
-        a[k++] = "second_stage";
-        a[k++] = "qemu=1";
-        a[k++] = "androidboot.hardware=redroid";
-        for (int i = 4; i < argc; i++) a[k++] = argv[i];
+        char *a[256] = {"/init", "second_stage"}; /* redroid's init reads androidboot.* here */
+        int k = 2;
+        for (char *w = strtok(cmdline, " "); w && k < 255; w = strtok(NULL, " ")) a[k++] = w;
         char *env[] = {"PATH=/product/bin:/system/bin:/vendor/bin", NULL};
         execve("/init", a, env);
         _exit(127);

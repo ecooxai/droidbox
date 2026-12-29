@@ -74,6 +74,9 @@ def main():
         link = tarfile.TarInfo("etc")
         link.type, link.linkname, link.mode = tarfile.SYMTYPE, "/system/etc", 0o777
         dst.addfile(link)
+        ipc = tarfile.TarInfo("ipc")  # init makes it, but here the root is read-only
+        ipc.type, ipc.mode = tarfile.DIRTYPE, 0o777
+        dst.addfile(ipc)
         so = tarfile.TarInfo("system/lib64/libdroidbox_netd.so")
         so.size, so.mode = len(helper), 0o644
         dst.addfile(so, io.BytesIO(helper))

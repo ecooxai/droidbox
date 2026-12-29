@@ -153,9 +153,17 @@ static int consistent(const struct dbx_buffer *b) {
            l.real_format == b->real_format && lseek(b->fd, 0, SEEK_END) >= b->size;
 }
 
+/* With the phone's own graphics driver, its allocator makes the buffers. The composer service still gets them through
+ * this module, and only passes them on. */
+static int phone_buffers(void) {
+    char v[PROP_VALUE_MAX];
+    return __system_property_get("ro.boot.redroid_gpu_mode", v) > 0 && !strcmp(v, "phone");
+}
+
 static int gr_register(const gralloc_module_t *m, buffer_handle_t h) {
     (void)m;
     struct dbx_buffer *b = get(h);
+    if (!b && phone_buffers()) return 0;
     if (!b || !consistent(b)) return -EINVAL;
     b->owner = 0; /* whatever it says is the sender's */
     return 0;
@@ -164,7 +172,7 @@ static int gr_register(const gralloc_module_t *m, buffer_handle_t h) {
 static int gr_unregister(const gralloc_module_t *m, buffer_handle_t h) {
     (void)m;
     struct dbx_buffer *b = get(h);
-    if (!b) return -EINVAL;
+    if (!b) return phone_buffers() ? 0 : -EINVAL;
     unmap(b);
     return 0;
 }
@@ -335,7 +343,7 @@ static int gr_alloc(alloc_device_t *d, int w, int h, int format, int usage, buff
 static int gr_free(alloc_device_t *d, buffer_handle_t h) {
     (void)d;
     struct dbx_buffer *b = get(h);
-    if (!b) return -EINVAL;
+    if (!b) return phone_buffers() ? 0 : -EINVAL;
     unmap(b);
     close(b->fd);
     close(b->vram_fd);

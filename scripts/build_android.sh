@@ -11,12 +11,24 @@ for arch in ${DBX_ARCHS:-x86_64 arm64}; do
 done
 for p in "${pids[@]}"; do wait "$p"; done
 echo "built droidbox-enter"
+[ "${1:-}" = starter ] && exit
 
 # The guest's root, from the image that scripts/build_image.sh or build_release.sh made
 image=$DBX_IMAGE:${DBX_TAG:-dev}
 o=$DBX_WORK/android/$DBX_ARCH
 "$DBX_REPO/scripts/build_guest.sh" >/dev/null
 c=$(docker create "$image" x); trap 'docker rm "$c" >/dev/null' EXIT
-docker export "$c" | python3 "$DBX_REPO/scripts/android_root.py" "$OUT/vendor/lib64/libdroidbox_netd.so" > "$o/root.tar.new"
-mv "$o/root.tar.new" "$o/root.tar"
-echo "built root.tar from $image"
+t=$(mktemp -d "$DBX_WORK/root.XXXXXX")
+trap 'docker rm "$c" >/dev/null; sudo rm -rf "$t"' EXIT
+docker export "$c" | python3 "$DBX_REPO/scripts/android_root.py" "$OUT/vendor/lib64/libdroidbox_netd.so" |
+    sudo tar -x --xattrs --xattrs-include='*' --numeric-owner -C "$t"
+sudo chown 0:0 "$t"; sudo chmod 755 "$t"
+# The newest modules, in case the image is older
+tar -c --mode=go-w --owner=0 --group=2000 -C "$DBX_REPO/image" vendor -C "$OUT" vendor/lib64 vendor/bin | sudo tar -x -C "$t"
+sudo mv "$t/vendor/lib64/libdroidbox_vold.so" "$t/system/lib64/"
+sudo chmod 755 "$t"/vendor/bin/{gpu_config.sh,droidbox-camera}
+# Compressed and read-only, as Android's own partitions are
+sudo mkfs.erofs -zlz4 "$o/root.img.new" "$t" >/dev/null
+sudo chown "$(id -u):$(id -g)" "$o/root.img.new"
+mv "$o/root.img.new" "$o/root.img"
+echo "built root.img from $image, $(($(stat -c %s "$o/root.img") >> 20)) MB"

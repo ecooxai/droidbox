@@ -3,7 +3,9 @@
  * - App folders on shared storage get a "project id" for counting space. btrfs, and ext4 or xfs without that
  *   feature, refuse it, and then no app gets an external cache or files folder. Counting falls back to du.
  * - The size of the storage is the size of a disk in /sys/block. /data is a folder of the host, so the size of its
- *   file system is given instead, for the made-up disk that the fstab names. */
+ *   file system is given instead, for the made-up disk that the fstab names.
+ * - Shared storage is bound to where the media provider reads it, without what is mounted inside. The host's
+ *   Download folder is mounted inside. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -14,6 +16,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
@@ -62,4 +65,11 @@ EXPORT int open(const char *path, int flags, ...) {
     int mode = flags & (O_CREAT | O_TMPFILE) ? va_arg(ap, int) : 0;
     va_end(ap);
     return strcmp(path, SIZE_FILE) ? next(path, flags, mode) : size_file();
+}
+
+EXPORT int mount(const char *source, const char *target, const char *type, unsigned long flags, const void *data) {
+    static int (*next)(const char *, const char *, const char *, unsigned long, const void *);
+    if (!next) next = dlsym(RTLD_NEXT, "mount");
+    if (flags == MS_BIND && source && !strncmp(source, "/data/media", 11)) flags |= MS_REC;
+    return next(source, target, type, flags, data);
 }
