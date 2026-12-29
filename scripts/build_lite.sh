@@ -5,6 +5,8 @@ set -euo pipefail
 . "$(dirname "$0")/env.sh"
 CTX=${OUT:?}/lite-image; rm -rf "${OUT:?}/lite-image"; mkdir -p "$CTX"
 cp -r "$DBX_REPO/image/lite/vendor" "$CTX/"
+"$DBX_REPO/scripts/build_overlay.sh" >/dev/null
+cp -r "$OUT/lite-vendor/." "$CTX/vendor/"
 c=$(docker create --platform "$PLATFORM" "$DBX_IMAGE:release"); trap 'docker rm "$c" >/dev/null' EXIT
 mkdir -p "$CTX/vendor/etc/permissions" "$CTX/vendor/etc/vintf"
 for f in etc/permissions/handheld_core_hardware.xml etc/vintf/manifest.xml build.prop; do docker cp -q "$c:/vendor/$f" "$CTX/vendor/$f"; done

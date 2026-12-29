@@ -21,12 +21,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/statfs.h>
 #include <sys/system_properties.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
@@ -328,6 +330,68 @@ static void share_downloads(void) {
     if (mount(from, dirs[2], NULL, MS_BIND, NULL) ||
         mount(NULL, dirs[2], NULL, MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME, NULL))
         fprintf(stderr, "droidbox-enter: Downloads are not shared: %s: %s\n", from, strerror(errno));
+}
+
+/* The phone reads its /sdcard through FUSE, whose cache trusts that nobody else changes the files behind it. After a
+ * change in Downloads the phone therefore has to forget what it knows: remounting makes the kernel drop all of that
+ * file system that is not in use, and changes nothing else. A process of its own does it, with its own mounts. */
+#define FUSE_MAGIC 0x65735546
+#define WATCHED (IN_CLOSE_WRITE | IN_MOVE | IN_DELETE | IN_CREATE | IN_ONLYDIR)
+static char *g_watched[2048]; /* folders by watch number */
+
+static void watch_folder(int in, const char *path) {
+    int w = inotify_add_watch(in, path, WATCHED);
+    if (w < 0) return;
+    if (w >= (int)(sizeof(g_watched) / sizeof(*g_watched))) { inotify_rm_watch(in, w); return; }
+    free(g_watched[w]);
+    g_watched[w] = strdup(path);
+    DIR *d = opendir(path);
+    for (struct dirent *e; d && (e = readdir(d)); ) {
+        char p[1024];
+        if (e->d_type != DT_DIR || !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (snprintf(p, sizeof(p), "%s/%s", path, e->d_name) < (int)sizeof(p)) watch_folder(in, p);
+    }
+    if (d) closedir(d);
+}
+
+static pid_t refresh_phone(int lock) {
+    static const char *const views[] = {"/mnt/user/0/emulated", "/storage/emulated"}, *view = NULL;
+    const char *from = getenv("DROIDBOX_DOWNLOADS");
+    if (!from) from = "/data/media/0/Download";
+    struct statfs f;
+    for (size_t i = 0; !view && i < sizeof(views) / sizeof(*views); i++)
+        if (!statfs(views[i], &f) && (unsigned)f.f_type == FUSE_MAGIC) view = views[i];
+    if (!*from || !view) return 0; /* before Android 11 it is no FUSE, and needs none of this */
+    pid_t parent = getpid(), p = fork();
+    if (p) return p;
+    close(lock);
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (getppid() != parent) _exit(0);
+    int in = inotify_init1(IN_CLOEXEC);
+    static const char own[] = "/mnt";
+    if (in < 0 || unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) ||
+        mount(view, own, NULL, MS_BIND, NULL)) {
+        fprintf(stderr, "droidbox-enter: the phone may show old contents of Downloads: %s\n", strerror(errno));
+        _exit(1);
+    }
+    watch_folder(in, from);
+    static char b[65536] __attribute__((aligned(8)));
+    for (ssize_t n; (n = read(in, b, sizeof(b))) > 0 || errno == EINTR; ) {
+        for (char *q = b; n > 0 && q < b + n; ) {
+            struct inotify_event *e = (void *)q;
+            q += sizeof(*e) + e->len;
+            if (e->mask & IN_Q_OVERFLOW) watch_folder(in, from);
+            if (e->wd < 0 || e->wd >= (int)(sizeof(g_watched) / sizeof(*g_watched)) || !g_watched[e->wd]) continue;
+            char c[1024];
+            if ((e->mask & IN_ISDIR) && (e->mask & (IN_CREATE | IN_MOVED_TO)) &&
+                snprintf(c, sizeof(c), "%s/%s", g_watched[e->wd], e->name) < (int)sizeof(c)) watch_folder(in, c);
+            if (e->mask & IN_IGNORED) { free(g_watched[e->wd]); g_watched[e->wd] = NULL; }
+        }
+        if (mount(NULL, own, NULL, MS_REMOUNT | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_LAZYTIME, NULL))
+            fprintf(stderr, "droidbox-enter: the phone may show old contents of Downloads: %s\n", strerror(errno));
+        usleep(200000); /* many changes at once need this only once */
+    }
+    _exit(1);
 }
 
 /* Mounts the guest's root, on a loop device that goes away with the mount. */
@@ -651,6 +715,7 @@ int main(int argc, char **argv) {
     sigaction(SIGHUP, &sa, NULL);
     sigaction(SIGCHLD, &sa, NULL); /* ends the sleep below */
     if (write(go[1], &c, 1) != 1) die("start");
+    pid_t refresher = refresh_phone(lock);
     int status = 0;
     while (!g_stop && waitpid(guest, &status, WNOHANG) != guest)
         if (unwanted(argv[3], image)) g_stop = 1;
@@ -658,6 +723,7 @@ int main(int argc, char **argv) {
     if (!g_stop)
         fprintf(stderr, "droidbox-enter: Android ended (%s %d)\n", WIFSIGNALED(status) ? "signal" : "status",
                 WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+    if (refresher > 0) kill(refresher, SIGKILL);
     end_guest();
     network_down();
     return g_stop ? 0 : 1;

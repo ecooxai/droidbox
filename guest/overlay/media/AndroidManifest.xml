@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.droidbox.overlay.media">
+    <application android:hasCode="false" />
+    <overlay android:targetPackage="com.android.providers.media.module" android:targetName="MediaProviderConfig"
+        android:isStatic="true" android:priority="1" />
+</manifest>

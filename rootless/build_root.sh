@@ -15,4 +15,11 @@ docker export "$c" | tar -x -C "$R" --no-same-owner --exclude=.dockerenv
 chmod -R u+rwX "$R"
 [ "$DBX_ARCH" != arm64 ] || "$DBX_REPO/rootless/media64.sh" "$R"
 "$DBX_REPO/rootless/prepare.sh" "$R" "$@"
+# The apps of the release: Firefox Nightly and the file manager Material Files. Android does not unpack the libraries of preinstalled apps.
+"$DBX_REPO/scripts/fetch_apps.sh" >/dev/null
+for a in FirefoxNightly MaterialFiles; do
+    d=$R/system/product/app/$a; mkdir -p "$d/lib/$DBX_ARCH"; cp "$DBX_WORK/dl/apps$suffix/$a.apk" "$d/"
+    unzip -q -j "$d/$a.apk" "lib/${DBX_ARCH/arm64/arm64-v8a}/*.so" -d "$d/lib/$DBX_ARCH"
+    chmod -R u=rwX,go=rX "$d"
+done
 echo "built $R, $(du -sm "$R" | cut -f1) MB"

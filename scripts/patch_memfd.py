@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""Lets Android's shared memory (libcutils' ashmem API) use memfd on ordinary Linux kernels.
+"""Two changes of Android's programs: shared memory on ordinary Linux kernels, and Downloads shared with the host.
+
+Shared memory (libcutils' ashmem API) is to use memfd.
 
 Android 16 uses memfd only if the kernel also answers ashmem's ioctls on it, which only Google's kernels do. With
 neither that nor /dev/ashmem, which left Linux in 5.18, nothing starts. libcutils itself does not need those ioctls
 for a memfd, so the function that checks for them is replaced by "return true".
+
+MediaProvider, which serves /sdcard, lets the kernel hold back writes and believe its own idea of a file's size. If
+the host changes a file in Downloads, the guest then sees the old size and loses what it writes. MediaProvider leaves
+that off on ChromeOS, which it knows by ro.boot.container; it is made to ask for ro.dbx.hostwriter instead, since
+the former changes much more in Android.
+The new name has the old one's length and last letter: the compiler put that letter into the code.
 
 usage: patch_memfd.py ROOT OUT    copies what has to change from ROOT to OUT, patched
 """
@@ -19,6 +27,8 @@ import zlib
 SYMBOL = b"_Z17has_memfd_supportv"
 RETURN_TRUE = {62: bytes.fromhex("b801000000c3"),          # mov eax, 1; ret
                183: bytes.fromhex("20008052c0035fd6")}     # mov w0, #1; ret
+
+ARC, NO_WRITEBACK = b"\0ro.boot.container\0", b"\0ro.dbx.hostwriter\0"
 
 
 class Unsupported(Exception):
@@ -81,13 +91,10 @@ def patch_library(elf):
     return elf[:at] + code + elf[at + len(code):]
 
 
-def patch_apex(data):
-    """The payload is an ext4 image, stored: the function is changed where it lies. None if there is nothing to do."""
-    with zipfile.ZipFile(io.BytesIO(data)) as z:
-        info = z.getinfo("apex_payload.img")
-        if info.compress_type != zipfile.ZIP_STORED:
-            raise Unsupported("compressed payload")
-        payload = z.read(info)
+def patch_payload(payload):
+    """The payload is an ext4 image: what changes is changed where it lies. None if there is nothing to do."""
+    if ARC in payload:  # in the native library in MediaProvider.apk, which is stored there
+        return payload.replace(ARC, NO_WRITEBACK)
     with tempfile.TemporaryDirectory() as d:
         image, lib = pathlib.Path(d, "image"), pathlib.Path(d, "lib")
         image.write_bytes(payload)
@@ -102,7 +109,18 @@ def patch_apex(data):
     if where < 0 or payload.find(elf[block:block + 4096], where + 1) >= 0:
         raise Unsupported("libcutils is not once in the image")
     where += at - block
-    patched = payload[:where] + code + payload[where + len(code):]
+    return payload[:where] + code + payload[where + len(code):]
+
+
+def patch_apex(data):
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        info = z.getinfo("apex_payload.img")
+        if info.compress_type != zipfile.ZIP_STORED:
+            raise Unsupported("compressed payload")
+        payload = z.read(info)
+    patched = patch_payload(payload)
+    if patched is None:
+        return None
 
     out = bytearray(data)
     name_len, extra_len = struct.unpack_from("<HH", data, info.header_offset + 26)
@@ -125,7 +143,7 @@ def main():
     root, out = map(pathlib.Path, sys.argv[1:])
     jobs = [(p, patch_library) for p in (root / "system/lib64/libcutils.so", root / "vendor/lib64/libcutils.so")]
     jobs += [(p, patch_apex) for p in sorted((root / "system/apex").glob("*.apex"))]
-    done = 0
+    done, media = 0, False
     for path, patch in jobs:
         try:
             result = patch(path.read_bytes())
@@ -137,7 +155,10 @@ def main():
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(result)
         done += 1
+        media |= ARC not in result and NO_WRITEBACK in result
         print("patched", path.relative_to(root))
+    if not media:
+        sys.exit("MediaProvider's setting was not found")
     print(done, "files")
 
 

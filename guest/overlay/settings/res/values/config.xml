@@ -1,0 +1,4 @@
+<resources>
+    <!-- The lite version has no Bluetooth, without which this page of Android 16 crashes. -->
+    <bool name="config_show_top_level_connected_devices">false</bool>
+</resources>

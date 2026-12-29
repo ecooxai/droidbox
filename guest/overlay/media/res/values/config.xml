@@ -1,0 +1,6 @@
+<resources>
+    <!-- The host writes here too. Without this, Android would show a changed file as it was when first seen. -->
+    <string-array name="config_supported_uncached_relative_paths">
+        <item>Download/</item>
+    </string-array>
+</resources>

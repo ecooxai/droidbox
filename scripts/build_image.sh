@@ -6,7 +6,10 @@ CTX=$OUT/image
 rm -rf "$CTX"; mkdir -p "$CTX/vendor"
 cp -r "$DBX_REPO/image/vendor/." "$CTX/vendor/"
 cp -r "$OUT/vendor/." "$CTX/vendor/"
-[ -d "$OUT/patched/system" ] || sudo python3 -I "$DBX_REPO/scripts/patch_memfd.py" "$ROOTFS" "$OUT/patched"
+if [ ! -d "$OUT/patched/system" ] || [ "$DBX_REPO/scripts/patch_memfd.py" -nt "$OUT/patched/system" ]; then
+    sudo rm -rf "$OUT/patched"
+    sudo python3 -I "$DBX_REPO/scripts/patch_memfd.py" "$ROOTFS" "$OUT/patched"
+fi
 cp -r "$OUT/patched/vendor/." "$CTX/vendor/"
 cp -r "$OUT/patched/system" "$CTX/system"
 # vold and servicemanager with their helpers (guest/vold, guest/servicemanager)

@@ -6,6 +6,7 @@ cd "$(dirname "$0")"
 ./build_virgl.sh
 ./build_guest.sh
 ./build_agent.sh
+./build_overlay.sh
 ./build_mesa.sh
 ./build_host.sh
 ./build_release.sh --package

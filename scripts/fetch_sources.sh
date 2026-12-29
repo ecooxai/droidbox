@@ -43,6 +43,13 @@ fail=0; for j in $(jobs -p); do wait "$j" || fail=1; done
     python3 -m venv "$DBX_WORK/venv"
     "$DBX_WORK/venv/bin/pip" install -q meson==1.13.1 ninja==1.13.2 Mako==1.4.3 PyYAML==6.0.5 packaging==26.4
 }
+# Google's resource compiler; Ubuntu's is too old for the resources of Android 16
+[ -x "$DBX_WORK/tools/aapt2" ] || {
+    v=9.5.3-16666295; mkdir -p "$DBX_WORK/tools"; f=$DBX_WORK/tools/aapt2.jar
+    curl -sSfL -o "$f" "https://dl.google.com/dl/android/maven2/com/android/tools/build/aapt2/$v/aapt2-$v-linux.jar"
+    echo "fa1014cb1431622d292ef55ba870e75882ea19987bec541698b912f446a2d08f  $f" | sha256sum -c --quiet
+    unzip -q -o "$f" aapt2 -d "$DBX_WORK/tools"; chmod 755 "$DBX_WORK/tools/aapt2"; rm "$f"
+}
 if [ ! -d "$ROOTFS/system" ]; then
     c=$(docker create --platform "$PLATFORM" "$BASE_IMAGE"); mkdir -p "$ROOTFS"
     docker export "$c" | sudo tar x -C "$ROOTFS"

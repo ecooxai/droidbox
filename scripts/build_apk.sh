@@ -1,5 +1,5 @@
 #!/bin/bash
-# build_apk.sh: the app for Android phones, with the guest's root inside. Needs build_android.sh's results.
+# build_apk.sh [root [lite]]: the app for Android phones, with the guest's root inside. Needs build_android.sh's results.
 # build_apk.sh noroot [lite]: the app that needs no root, with Android 11 from rootless/build_root.sh.
 # DBX_ARCH picks the phone's processor; DBX_KEYSTORE a signing key (default: one of the work directory, made once).
 set -euo pipefail
@@ -7,7 +7,7 @@ set -euo pipefail
 SDK=${ANDROID_HOME:-$DBX_WORK/sdk}; T=$SDK/build-tools/36.0.0; JAR=$SDK/platforms/android-36/android.jar
 NDK=${ANDROID_NDK:-$SDK/ndk/28.2.13676358}
 A=$DBX_REPO/android/app; W=$DBX_WORK/android/$DBX_ARCH
-KIND=${1:-root}; NAME=droidbox-android-$DBX_ARCH; API=34; GUEST=$A/src/com/droidbox/app/Guest.java
+KIND=${1:-root}; NAME=droidbox${2:+-$2}-android-$DBX_ARCH; API=34; GUEST=$A/src/com/droidbox/app/Guest.java
 if [ "$KIND" = noroot ]; then
     NAME=droidbox-noroot${2:+-$2}-android-$DBX_ARCH; API=30; GUEST=$DBX_REPO/rootless/app/src/com/droidbox/app/Guest.java
     ROOT=$DBX_WORK/rootless/$DBX_ARCH/root${2:+-$2}
@@ -62,7 +62,7 @@ if [ "$KIND" = noroot ]; then
         -o \( -type f -o -type d -o -type l \) -printf '%P\0' | sort -z |
         tar -c --format=gnu --no-recursion --hard-dereference --owner=0 --group=0 --mtime=@0 --null -T -) | { command -v pigz >/dev/null && pigz -9 || gzip -6; } > "$O/root/assets/root.tgz"
 else
-    ln "$W/${DBX_ROOT_IMAGE:-root.img}" "$O/root/assets/root.img"
+    ln "$W/root${2:+-$2}.img" "$O/root/assets/root.img"
 fi
 (cd "$O/root" && zip -q -r ../base.apk classes.dex lib && zip -q -0 ../base.apk assets/*)
 "$T/zipalign" -f -p 4 "$O/base.apk" "$O/aligned.apk"

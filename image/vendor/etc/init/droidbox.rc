@@ -21,6 +21,8 @@ on property:init.svc.console=running
 # The made-up disk of fstab.redroid
 on early-init
     write /dev/block/droidbox-data 0
+    # The host changes files in Downloads too; see scripts/patch_memfd.py
+    setprop ro.dbx.hostwriter true
 
 # Without a battery Android would be an unplugged phone at 0 %. The level goes first: Android shuts down at 0.
 service droidbox-power /system/bin/sh -c "cmd battery set -f level 100; cmd battery set -f ac 1; cmd battery set -f status 5; cmd battery set -f present 1"
@@ -36,3 +38,7 @@ on property:sys.boot_completed=1
 # SurfaceFlinger complains at every frame that it gets no fence, which is right: frames are finished when shown.
 on early-init
     setprop log.tag.Scheduler S
+
+# The host has its own volume; the guest's starts at the top so that sound is not made quiet twice.
+on early-init
+    setprop ro.config.media_vol_default 15
