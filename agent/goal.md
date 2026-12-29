@@ -36,8 +36,11 @@ and GPU use. It is published on GitHub, and proven from the published files.
 
 `rootless/engine.c` works on this Linux computer as an ordinary user, x86_64 (2026-12-29): guest shell with uid 0, links, scripts,
 files, signals. 200 program starts take 1.4 s; a walk of /system takes 0.073 s against 0.011 s directly.
-arm64 compiles but has not run. Not yet run inside an Android app. Next: `servicemanager` stops because there is no `/dev/binder`
-(write our own binder); make `/apex/com.android.art` point to `com.android.art.debug`; write `/linkerconfig` with `linkerconfig --target`.
+The guest's Java machine starts (`dalvikvm64 -showversion`), and its own `init` boots its first stages: properties, linker setup, apexd, ueventd.
+arm64 compiles but has not run. Not yet run inside an Android app. Next: our own binder (nothing provides `/dev/binder`), which
+servicemanager and nearly all other services need. `rootless/prepare.sh` readies an unpacked root;
+`~/droidbox-work/rootless/init-log.sh SECONDS` tries init in its own process namespace, with the log in `kmsg.txt` beside it.
+Always use such a namespace on this computer: init kills whole process groups.
 Start a guest program: `~/droidbox-work/rootless/x86_64/engine 0 ~/droidbox-work/rootless/r11 /system/bin/sh sh -c 'id'`
 `rootless/build.sh` compiles it into `~/droidbox-work/rootless/ARCH/`.
 The unpacked Android 11 guest is `~/droidbox-work/rootless/r11` (its apex modules are plain folders, so nothing needs mounting).

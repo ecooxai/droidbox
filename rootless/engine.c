@@ -105,7 +105,12 @@ static const char *const g_host_dirs[] = {"/proc", "/sys"};
 static const char *const g_host_devices[] = {"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty",
     "/dev/ptmx", "/dev/pts", "/dev/fd", "/dev/ashmem"};
 
+/* Kernel settings that the guest's init insists on; it gets files of its own for them */
+static const char *const g_own_settings[] = {"/proc/sys/kernel/kptr_restrict", "/proc/sys/vm/mmap_rnd_bits",
+    "/proc/sys/vm/mmap_rnd_compat_bits"};
+
 static int of_host(const char *g) {
+    if (starts(g, "/proc/sys/")) for (size_t i = 0; i < NELEM(g_own_settings); i++) if (same(g, g_own_settings[i])) return 0;
     for (size_t i = 0; i < NELEM(g_host_dirs); i++) if (in(g, g_host_dirs[i])) return 1;
     if (starts(g, "/dev/")) for (size_t i = 0; i < NELEM(g_host_devices); i++) if (in(g, g_host_devices[i])) return 1;
     return 0;
@@ -131,6 +136,14 @@ static size_t guest_path(char *h, size_t n) {
     memcpy(h, h + cut, n -= cut);
     if (!n) h[n++] = '/';
     return n;
+}
+
+/* Whether G and the REST of the path after it are one of the guest's own settings */
+static int settings_ahead(const char *g, const char *rest) {
+    size_t n = len(g);
+    for (size_t i = 0; i < NELEM(g_own_settings); i++)
+        if (starts(g_own_settings[i], g) && same(g_own_settings[i] + n, rest)) return 1;
+    return 0;
 }
 
 #define NOFOLLOW 1
@@ -169,7 +182,7 @@ static __attribute__((noinline)) int translate(int dir, const char *path, int ho
         char *q = p;
         while (*q == '/') q++;
         if (!*q && (how & NOFOLLOW) && !*p) break;
-        if (of_host(g)) { /* the kernel can follow these itself */
+        if (of_host(g) && !(starts(p, "/") && starts(g, "/proc") && settings_ahead(g, p))) { /* the kernel can follow these itself */
             if (*p) { size_t m = len(p); if (n + m >= PATH) return -ENAMETOOLONG; memcpy(g + n, p, m + 1); n += m; }
             break;
         }
@@ -306,12 +319,12 @@ static const struct path_call g_path_calls[] = {
 };
 /* Calls that need a privilege, for things which here simply are as they are */
 static const short g_ignored[] = {__NR_mount, __NR_umount2, __NR_setgroups, __NR_capset, __NR_fchown, __NR_setxattr, __NR_lsetxattr,
-    __NR_fsetxattr, __NR_chroot, __NR_unshare, __NR_setns, __NR_sethostname, __NR_setdomainname, __NR_reboot, __NR_swapon,
+    __NR_fsetxattr, __NR_chroot, __NR_unshare, __NR_setns, __NR_sethostname, __NR_setdomainname, __NR_swapon,
     __NR_init_module, __NR_finit_module, __NR_delete_module, __NR_syslog, __NR_settimeofday, __NR_clock_settime};
 static const short g_other[] = {__NR_fchownat, __NR_readlinkat, __NR_getcwd, __NR_execve, __NR_execveat, __NR_renameat, __NR_renameat2,
     __NR_linkat, __NR_fstat, __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid, __NR_getresuid, __NR_getresgid, __NR_setuid,
     __NR_setgid, __NR_setreuid, __NR_setregid, __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid, __NR_capget, __NR_bind,
-    __NR_connect, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr, __NR_rt_sigaction, __NR_rt_sigprocmask};
+    __NR_connect, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr, __NR_rt_sigaction, __NR_rt_sigprocmask, __NR_reboot};
 
 struct k_sigaction { void *handler; unsigned long flags; void *restorer; unsigned long mask; };
 #define SYSBIT (1ul << (SIGSYS - 1))
@@ -413,6 +426,9 @@ static long handle(long nr, long *a, ucontext_t *uc) {
         return r;
     }
     case __NR_fchownat: return 0;
+    case __NR_reboot: /* first only turns ctrl-alt-del off */
+        if (a[2]) CALL(exit_group, 0);
+        return 0;
     case __NR_readlinkat: return read_link(a);
     case __NR_getcwd: {
         char p[PATH];
