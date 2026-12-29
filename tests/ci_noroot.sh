@@ -41,6 +41,10 @@ if [ -n "${MEDIA_JAR:-}" ]; then # MediaTest.java and a file to play
     timeout 60 adb -s $D push "$MEDIA_JAR" /data/local/tmp/t.jar; timeout 60 adb -s $D push "$MEDIA_FILE" /data/local/tmp/t.mp4
     g CLASSPATH=/data/local/tmp/t.jar app_process / MediaTest /data/local/tmp/t.mp4 | tee "$O/media.txt"
     grep -q 'MEDIA OK' "$O/media.txt"; check "media player" $?
+    before=$(g dumpsys --pid media.resource_manager | tr -dc 0-9)
+    g service call media.resource_manager 8 i32 1; sleep 2
+    after=$(g dumpsys --pid media.resource_manager | tr -dc 0-9); echo "media server: $before, then $after"
+    [ -n "$before" ] && [ "$before" = "$after" ]; check "media server lives after a newer call" $?
 fi
 if [ -n "$APP" ]; then
     timeout 120 adb -s $D install "$APP"; check "install an app" $?
