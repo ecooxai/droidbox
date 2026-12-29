@@ -13,3 +13,19 @@ for a in "${@:-$DBX_ARCH}"; do
         "$DBX_REPO/rootless/guest/audio_service.c" -o "$o/audio_service"
     echo "built $o/engine, audio_service"
 done
+# The part in Android's system server, compiled against stubs of what the SDK does not show
+SDK=${ANDROID_HOME:-$DBX_WORK/sdk}; T=$SDK/build-tools/36.0.0; JAR=$SDK/platforms/android-36/android.jar
+S=$DBX_REPO/rootless/guest/services; o=$DBX_WORK/rootless/services
+rm -rf "$o"; mkdir -p "$o"/{stubs,classes}
+javac -Xlint:-options --release 11 -cp "$JAR" -d "$o/stubs" $(find "$S/stubs" -name '*.java')
+javac -Xlint:-options --release 11 -cp "$o/stubs:$JAR" -d "$o/classes" $(find "$S/src" -name '*.java')
+"$T/d8" --release --min-api 30 --classpath "$o/stubs" --lib "$JAR" --output "$o/droidbox-services.jar" $(find "$o/classes" -name '*.class')
+KEY=${DBX_KEYSTORE:-$DBX_WORK/droidbox.keystore}
+[ -f "$KEY" ] || keytool -genkeypair -keystore "$KEY" -storepass droidbox -alias droidbox -keyalg RSA -keysize 3072 -validity 20000 -dname CN=droidbox 2>/dev/null
+for n in android settings; do
+    "$T/aapt2" compile --dir "$S/overlay/$n/res" -o "$o/$n.zip"
+    "$T/aapt2" link -I "$JAR" --no-resource-deduping --manifest "$S/overlay/$n/AndroidManifest.xml" --min-sdk-version 30 --target-sdk-version 30 -o "$o/base.apk" "$o/$n.zip"
+    "$T/zipalign" -f 4 "$o/base.apk" "$o/aligned.apk"
+    "$T/apksigner" sign --ks "$KEY" --ks-pass "pass:${DBX_KEYSTORE_PASS:-droidbox}" --out "$o/droidbox-$n-overlay.apk" "$o/aligned.apk"
+done
+echo "built $o/droidbox-services.jar, overlays"

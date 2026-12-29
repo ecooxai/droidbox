@@ -514,6 +514,15 @@ static long socket_call(long nr, long fd, const struct sockaddr_un *a, long size
         long r = dbx_call(nr, fd, (long)a, size, 0, 0, 0);
         return r == -EINVAL || r == -EPERM || r == -EACCES ? 0 : r; /* a silent one, or a group that is closed to apps */
     }
+    int six = a->sun_family == AF_INET6;
+    if (nr == __NR_bind && (six || a->sun_family == AF_INET) && size >= (six ? 28 : 16) && size <= 28 && ends(g_exe, "/bin/adbd")) {
+        /* whoever reaches adb controls the guest: only the phone itself, not its network */
+        unsigned char b[28], *ip = b + (six ? 20 : 4);
+        memcpy(b, a, size);
+        if (six) b[18] = b[19] = 0xff; /* ::ffff:127.0.0.1 */
+        ip[0] = 127; ip[1] = ip[2] = 0; ip[3] = 1;
+        return dbx_call(nr, fd, (long)b, size, 0, 0, 0);
+    }
     if (size <= 3 || a->sun_family != AF_UNIX || a->sun_path[0] != '/') return dbx_call(nr, fd, (long)a, size, 0, 0, 0);
     struct sockaddr_un b;
     long n = host_name(a, size, &b);
@@ -528,7 +537,8 @@ static void watch_sends(void) {
     unsigned long ip = (unsigned long)dbx_after_call;
     struct sock_filter f[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sendmsg, 1, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sendmsg, 2, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_writev, 1, 0),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sendto, 0, 4),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)ip, 0, 1), /* the lower half is enough to know the engine by */
@@ -540,7 +550,8 @@ static void watch_sends(void) {
     CALL(seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &p);
 }
 static long new_socket(long *a) {
-    long r = CALL(socket, a[0], a[1], a[2]);
+    int rules = a[0] == AF_NETLINK && a[2] == 0 /* NETLINK_ROUTE */ && same(g_exe, "/system/bin/netd"); /* it would only be refused */
+    long r = rules ? -EPERM : CALL(socket, a[0], a[1], a[2]);
     if (a[0] != AF_NETLINK || (r != -EACCES && r != -EPERM)) return r;
     r = CALL(socket, AF_UNIX, SOCK_DGRAM | (a[1] & (SOCK_CLOEXEC | SOCK_NONBLOCK)), 0);
     if (FAILED(r)) return r;
@@ -563,11 +574,13 @@ static __attribute__((noinline)) long send_call(long nr, long *a) {
     if (CALL(getsockname, a[0], &me, &n) || me.sun_family != AF_UNIX || n != 8 || me.sun_path[0]) return r;
     struct iovec one = {(void *)a[1], a[2]}, *v = &one;
     size_t parts = 1, all = 0, got = 0;
+    if (nr == __NR_writev) { v = (void *)a[1]; parts = a[2]; }
     if (nr == __NR_sendmsg) { struct msghdr *m = (void *)a[1]; v = m->msg_iov; parts = m->msg_iovlen; }
     struct { struct nlmsghdr h; int error; struct nlmsghdr of; } reply = {.error = -EPERM};
     for (size_t i = 0; i < parts; all += v[i++].iov_len)
         for (size_t j = 0; j < v[i].iov_len && got < sizeof(reply.of); j++) ((char *)&reply.of)[got++] = ((char *)v[i].iov_base)[j];
     if (got < sizeof(reply.of)) return all;
+    if (reply.of.nlmsg_type < 256) reply.error = 0; /* routes and rules: the phone's are used, whatever netd makes of them */
     reply.h = (struct nlmsghdr){sizeof(reply), NLMSG_ERROR, 0, reply.of.nlmsg_seq, reply.of.nlmsg_pid};
     CALL(sendto, a[0], &reply, sizeof(reply), MSG_DONTWAIT | MSG_NOSIGNAL, &me, n);
     return all;
@@ -765,7 +778,7 @@ static long handle(long nr, long *a, ucontext_t *uc) {
     case __NR_renameat2: case __NR_linkat: return two_paths(nr, a);
     case __NR_mmap: return binder_mmap(a);
     case __NR_ioctl: return binder_ioctl(a);
-    case __NR_sendmsg: case __NR_sendto: return send_call(nr, a);
+    case __NR_sendmsg: case __NR_sendto: case __NR_writev: return send_call(nr, a);
     case __NR_socket: return new_socket(a);
     case __NR_bind: case __NR_connect: return socket_call(nr, a[0], (void *)a[1], a[2]);
     case __NR_getsockname: case __NR_getpeername: return socket_name_call(nr, a);
@@ -836,6 +849,14 @@ static void install_filter(void) {
     ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[2])));
     ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SO_PEERCRED, 0, 1));
     ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
+    ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    /* Marks on packets are for rules of a network that is the phone's: done */
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_setsockopt, 0, 6));
+    ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[1])));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SOL_SOCKET, 0, 3));
+    ADD(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, FIELD(args[2])));
+    ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SO_MARK, 0, 1));
+    ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 0));
     ADD(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     /* What is sent to a name, which may be a path */
     ADD(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sendto, 0, 4));

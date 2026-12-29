@@ -1,0 +1,5 @@
+<resources>
+    <string-array name="config_deviceSpecificSystemServices">
+        <item>com.droidbox.guest.Services</item>
+    </string-array>
+</resources>

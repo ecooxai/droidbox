@@ -101,6 +101,13 @@ find "$R/system" -type d \( -path '*/oat/x86' -o -path '*/oat/arm' \) -prune -ex
 L=${DBX_WORK:-$HOME/droidbox-work}/out/${abi/arm64-v8a/arm64}/vendor
 cp "$L"/lib64/hw/{gralloc,hwcomposer,audio.primary}.droidbox.so "$R/vendor/lib64/hw/"
 mkdir -p "$R/vendor/framework" "$R/dev/droidbox"; cp "$L/framework/droidbox-agent.jar" "$R/vendor/framework/"
+# A part of the system server, which shows the host's network to Android; see rootless/guest/services
+S=${DBX_WORK:-$HOME/droidbox-work}/rootless/services
+cp "$S/droidbox-services.jar" "$R/system/framework/"
+for n in android settings; do mkdir -p "$R/system/product/overlay/droidbox-$n"; cp "$S/droidbox-$n-overlay.apk" "$R/system/product/overlay/droidbox-$n/"; done
+# adb at port 5566 of the host itself; see socket_call in engine.c
+sed -i '/^service\.adb\.tcp\.port=/d' "$R/system/build.prop"; echo service.adb.tcp.port=5566 >> "$R/system/build.prop"
+sed -i -E '/SYSTEMSERVERCLASSPATH/{s#:/system/framework/droidbox-services.jar##; s#$#:/system/framework/droidbox-services.jar#}' "$R/init.environ.rc"
 sed -i -E '/^ro\.hardware\.(gralloc|hwcomposer|audio\.primary)=/d' "$R/vendor/build.prop"
 printf 'ro.hardware.%s=droidbox\n' gralloc hwcomposer audio.primary >> "$R/vendor/build.prop"
 cat > "$R/system/etc/init/droidbox.rc" <<'RC'
@@ -126,8 +133,6 @@ on property:sys.boot_completed=1
 RC
 cat > "$R/system/bin/droidbox-setup" <<'SH'
 #!/system/bin/sh
-# There is no radio behind it, and its app would only stop again and again
-settings put global bluetooth_on 0
 cmd battery set -f level 100; cmd battery set -f ac 1; cmd battery set -f status 5; cmd battery set -f present 1
 SH
 chmod 644 "$R/system/etc/init/droidbox.rc"; chmod 755 "$R/system/bin/droidbox-setup"

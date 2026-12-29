@@ -3,17 +3,24 @@ package com.droidbox.app;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.res.AssetFileDescriptor;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.provider.Settings;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
+import android.util.Log;
 import java.io.EOFException;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.InetAddress;
 import java.nio.file.Files;
 import java.util.zip.GZIPInputStream;
 
@@ -50,6 +57,44 @@ final class Guest {
         serving = true;
         run.mkdirs();
         Native.start(run.getPath());
+        showNetwork();
+    }
+
+    /** Tells the guest how the phone is connected; see rootless/guest/services. */
+    private void showNetwork() {
+        ConnectivityManager m = context.getApplicationContext().getSystemService(ConnectivityManager.class);
+        write("");
+        m.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
+            private LinkProperties link;
+            private boolean unmetered;
+            private String told = "";
+
+            @Override public void onLinkPropertiesChanged(Network n, LinkProperties p) { link = p; tell(); }
+            @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities c) {
+                unmetered = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+                tell();
+            }
+            @Override public void onLost(Network n) { link = null; tell(); }
+
+            private void tell() {
+                StringBuilder s = new StringBuilder();
+                if (link != null && link.getInterfaceName() != null) {
+                    s.append("interface ").append(link.getInterfaceName()).append('\n');
+                    for (LinkAddress a : link.getLinkAddresses()) s.append("address ").append(a).append('\n');
+                    for (InetAddress a : link.getDnsServers()) s.append("dns ").append(a.getHostAddress()).append('\n');
+                    if (unmetered) s.append("unmetered\n");
+                }
+                if (!s.toString().equals(told)) write(told = s.toString());
+            }
+        });
+    }
+
+    private void write(String network) {
+        try {
+            Files.write(new File(run, "network").toPath(), network.getBytes());
+        } catch (IOException e) {
+            Log.w("droidbox", "the guest does not learn of the network", e);
+        }
     }
 
     String refusal() { return "Android did not start.\n"; }
