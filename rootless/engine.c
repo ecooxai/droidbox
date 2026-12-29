@@ -27,6 +27,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/ucontext.h>
@@ -333,14 +334,14 @@ static const struct path_call g_path_calls[] = {
     {__NR_listxattr, -1, 0, FOLLOW, 0}, {__NR_llistxattr, -1, 0, STAY, 0},
 };
 /* Calls that need a privilege, for things which here simply are as they are */
-static const short g_ignored[] = {__NR_mount, __NR_umount2, __NR_setgroups, __NR_capset, __NR_chroot, __NR_unshare, __NR_setns, __NR_sethostname, __NR_setdomainname, __NR_swapon,
+static const short g_ignored[] = {__NR_umount2, __NR_setgroups, __NR_capset, __NR_chroot, __NR_unshare, __NR_setns, __NR_sethostname, __NR_setdomainname, __NR_swapon,
     __NR_init_module, __NR_finit_module, __NR_delete_module, __NR_syslog, __NR_settimeofday, __NR_clock_settime, __NR_seccomp};
 /* Tried, and fine if not permitted: priorities and limits */
 static const short g_tried[] = {__NR_setpriority, __NR_prlimit64, __NR_sched_setscheduler, __NR_sched_setparam, __NR_sched_setattr, __NR_ioprio_set,
     __NR_mlockall};
 /* prctl's options that need a privilege; and seccomp, as filters of the guest would not know the engine */
 static const short g_prctl[] = {PR_CAPBSET_DROP, PR_SET_SECUREBITS, PR_CAP_AMBIENT, PR_SET_SECCOMP};
-static const short g_other[] = {__NR_fchownat, __NR_readlinkat, __NR_getcwd, __NR_execve, __NR_execveat, __NR_renameat, __NR_renameat2,
+static const short g_other[] = {__NR_mount, __NR_fchownat, __NR_readlinkat, __NR_getcwd, __NR_execve, __NR_execveat, __NR_renameat, __NR_renameat2,
     __NR_linkat, __NR_fstat, __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid, __NR_getresuid, __NR_getresgid, __NR_setuid,
     __NR_setgid, __NR_setreuid, __NR_setregid, __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid, __NR_capget, __NR_bind,
     __NR_connect, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr, __NR_rt_sigaction, __NR_rt_sigprocmask, __NR_reboot, __NR_getsockname, __NR_getpeername,
@@ -490,6 +491,16 @@ static __attribute__((noinline)) long two_paths(long nr, long *a) {
     if (!bad) bad = translate(a[2], (char *)a[3], NOFOLLOW, y, NULL);
     return bad ? bad : dbx_call(nr, AT_FDCWD, (long)x, AT_FDCWD, (long)y, a[4], 0);
 }
+/* mount is a privilege. A folder shown at a second, still empty place can be a link there; other mounts do nothing */
+static __attribute__((noinline)) long mount_call(const long *a) {
+    char from[PATH], at[PATH], g_from[PATH], g_at[PATH];
+    struct stat st;
+    if ((a[3] & (MS_BIND | MS_REMOUNT)) != MS_BIND || !a[0] || !a[1]) return 0;
+    if (translate(AT_FDCWD, (char *)a[0], 0, from, g_from) || translate(AT_FDCWD, (char *)a[1], NOFOLLOW, at, g_at)) return 0;
+    if (in(g_from, g_at) || in(g_at, g_from) || CALL(newfstatat, AT_FDCWD, from, &st, 0) || !S_ISDIR(st.st_mode)) return 0;
+    if (!CALL(unlinkat, AT_FDCWD, at, AT_REMOVEDIR)) CALL(symlinkat, g_from, AT_FDCWD, at);
+    return 0;
+}
 static __attribute__((noinline)) long read_link(long *a) {
     char host[PATH], g[PATH], to[PATH];
     int bad = translate(a[0], (char *)a[1], NOFOLLOW, host, g);
@@ -557,6 +568,7 @@ static long handle(long nr, long *a, ucontext_t *uc) {
     }
     switch (nr) {
     case __NR_prctl: return 0;
+    case __NR_mount: return mount_call(a);
     case __NR_rt_sigaction: return signal_action(a);
     case __NR_rt_sigprocmask: { /* on return from this handler the mask is the saved one: change that */
         unsigned long *m = (unsigned long *)&uc->uc_sigmask, old = *m, s;
