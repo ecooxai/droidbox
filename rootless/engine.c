@@ -494,11 +494,36 @@ static __attribute__((noinline)) long attribute_call(long nr, long *a, int by_fd
     return dbx_call(nr, a[0], a[1], a[2], a[3], a[4], 0);
 }
 
-/* A Unix socket's name in the file system, for the phone. Returns its size. */
+/* Names of sockets outside of the file system are shared with the phone, whose own programs use the same ones:
+   the guest's get this in front, one per root folder. */
+#define TAG_SIZE 5
+static const char *name_tag(void) {
+    static char t[TAG_SIZE] = "db";
+    if (!t[2]) {
+        u32 h = 5381;
+        for (const char *p = g_root; *p; p++) h = h * 33 + *p;
+        for (int i = 3; i < 5; i++) t[i] = 'a' + (h >> i * 5) % 26;
+        t[2] = 'a' + h % 26;
+    }
+    return t;
+}
+static int tagged_name(const char *n) {
+    for (int i = 0; i < TAG_SIZE; i++) if (n[i] != name_tag()[i]) return 0;
+    return 1;
+}
+/* A Unix socket's name for the phone. Returns its size. */
 static __attribute__((noinline)) long host_name(const struct sockaddr_un *a, long size, struct sockaddr_un *b) {
     char path[UNIX_PATH_MAX + 1], out[PATH];
     size_t n = size - offsetof(struct sockaddr_un, sun_path);
     if (n > UNIX_PATH_MAX) return -EINVAL;
+    if (!a->sun_path[0]) {
+        size_t tag = n + TAG_SIZE <= UNIX_PATH_MAX ? TAG_SIZE : 0;
+        b->sun_family = AF_UNIX;
+        b->sun_path[0] = 0;
+        memcpy(b->sun_path + 1, name_tag(), tag);
+        memcpy(b->sun_path + 1 + tag, a->sun_path + 1, n - 1);
+        return size + tag;
+    }
     memcpy(path, a->sun_path, n);
     path[n] = 0;
     int bad = translate(AT_FDCWD, path, 0, out, NULL);
@@ -523,7 +548,7 @@ static long socket_call(long nr, long fd, const struct sockaddr_un *a, long size
         ip[0] = 127; ip[1] = ip[2] = 0; ip[3] = 1;
         return dbx_call(nr, fd, (long)b, size, 0, 0, 0);
     }
-    if (size <= 3 || a->sun_family != AF_UNIX || a->sun_path[0] != '/') return dbx_call(nr, fd, (long)a, size, 0, 0, 0);
+    if (size <= 3 || a->sun_family != AF_UNIX || (a->sun_path[0] && a->sun_path[0] != '/')) return dbx_call(nr, fd, (long)a, size, 0, 0, 0);
     struct sockaddr_un b;
     long n = host_name(a, size, &b);
     return n < 0 ? n : dbx_call(nr, fd, (long)&b, n, 0, 0, 0);
@@ -562,7 +587,7 @@ static long new_socket(long *a) {
 }
 static __attribute__((noinline)) long send_call(long nr, long *a) {
     const struct sockaddr_un *to = nr == __NR_sendto ? (void *)a[4] : NULL;
-    if (to && a[5] > 3 && to->sun_family == AF_UNIX && to->sun_path[0] == '/') {
+    if (to && a[5] > 3 && to->sun_family == AF_UNIX && (!to->sun_path[0] || to->sun_path[0] == '/')) {
         struct sockaddr_un b;
         long n = host_name(to, a[5], &b);
         return n < 0 ? n : dbx_call(nr, a[0], a[1], a[2], a[3], (long)&b, n);
@@ -591,6 +616,14 @@ static long socket_name_call(long nr, long *a) {
     u32 *size = (u32 *)a[2], n = sizeof(b);
     char p[sizeof(b.sun_path) + 1];
     long r = dbx_call(nr, a[0], (long)&b, (long)&n, 0, 0, 0);
+    size_t tagged = offsetof(struct sockaddr_un, sun_path) + 1 + TAG_SIZE;
+    if (!r && b.sun_family == AF_UNIX && n >= tagged && n <= sizeof(b) && !b.sun_path[0] && tagged_name(b.sun_path + 1)) {
+        n -= TAG_SIZE;
+        for (size_t i = 1; i < n - offsetof(struct sockaddr_un, sun_path); i++) b.sun_path[i] = b.sun_path[i + TAG_SIZE];
+        memcpy((void *)a[1], &b, n < *size ? n : *size);
+        *size = n;
+        return 0;
+    }
     if (r || b.sun_family != AF_UNIX || n <= 3 || n > sizeof(b) || b.sun_path[0] != '/') return dbx_call(nr, a[0], a[1], a[2], 0, 0, 0);
     size_t l = n - offsetof(struct sockaddr_un, sun_path);
     memcpy(p, b.sun_path, l);

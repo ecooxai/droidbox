@@ -53,6 +53,9 @@ for b in binder hwbinder vndbinder; do : > "$R/dev/binderfs/$b"; ln -sfn "/dev/b
 rm -rf "$R"/linkerconfig/*
 sed -i -E 's#(linkerconfig --target) /linkerconfig/bootstrap$#\1 /linkerconfig#; s#^( *chmod 644) /linkerconfig/bootstrap/#\1 /linkerconfig/#; s#^( *copy) /linkerconfig/bootstrap/#\1 /linkerconfig/#; /mount none .*linkerconfig/d' "$rc/init.rc"
 cp "${DBX_WORK:-$HOME/droidbox-work}/rootless/${abi/arm64-v8a/arm64}/audio_service" "$R/vendor/bin/hw/android.hardware.audio.service"
+# Where the media server is a 32-bit program: one that says no, since Android waits for it
+[ "$(od -An -tu1 -j4 -N1 "$R/system/bin/mediaserver" | tr -d ' ')" != 1 ] ||
+    cp "${DBX_WORK:-$HOME/droidbox-work}/rootless/${abi/arm64-v8a/arm64}/no_media" "$R/system/bin/mediaserver"
 # Services that cannot work here are not started: 32-bit ones, and those for hardware, kernel events and the phone network
 off=" ueventd wificond vendor.wifi_hal_legacy vendor.ril-daemon vendor.sensors-hal-2-1-mock traced traced_probes traced_perf heapprofd usbd
  vendor.bluetooth-1-1 vendor.gnss-2-1 vendor.power.stats-hal-1-0-mock iorapd mdnsd incidentd storaged "

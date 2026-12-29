@@ -11,7 +11,9 @@ for a in "${@:-$DBX_ARCH}"; do
         -Wl,-z,max-page-size=16384 "$DBX_REPO/rootless/engine.c" -o "$o/engine"
     "$NDK/clang" --target="${a/arm64/aarch64}-linux-android30" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-parentheses \
         "$DBX_REPO/rootless/guest/audio_service.c" -o "$o/audio_service"
-    echo "built $o/engine, audio_service"
+    "$NDK/clang" --target="${a/arm64/aarch64}-linux-android30" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-parentheses \
+        "$DBX_REPO/rootless/guest/no_media.c" -lbinder_ndk -o "$o/no_media"
+    echo "built $o/engine, audio_service, no_media"
 done
 # The part in Android's system server, compiled against stubs of what the SDK does not show
 SDK=${ANDROID_HOME:-$DBX_WORK/sdk}; T=$SDK/build-tools/36.0.0; JAR=$SDK/platforms/android-36/android.jar
