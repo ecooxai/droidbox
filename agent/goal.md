@@ -10,15 +10,18 @@ and GPU use. It is published on GitHub, and proven from the published files.
 
 - [ ] Finish the test of the Android app on x86_64 (emulator-5580, guest adb port 5565): input, sound, mic, camera, Chromium with
       the WebGPU game, Firefox, an open-source game, CPU/RAM, Downloads both ways, Stop, clear data. Fix what it finds.
+      2026-12-29: the tester (Sonnet subagent a61655b52c571d38f) was stopped at the usage limit before it reported; no results yet.
 - [ ] arm64 app on the arm64 emulator (emulator-5584):
       `PORT=5566 WAIT=600 scripts/android/app.sh emulator-5584 ~/droidbox-work/android/arm64/droidbox-android-arm64.apk`
+      2026-12-29: the emulator itself stopped about 8 minutes into its boot, before the app was installed; cause not looked into.
+      Start it again with `~/droidbox-work/android/arm-up.sh` (`-wipe-data` for a fresh one).
 - [ ] x86_64 packages from the release image: `DBX_TAG=release scripts/build_android.sh && scripts/build_apk.sh`,
       `scripts/build_release.sh --package` (not while the x86_64 test uses the current APK)
 - [ ] GitHub release: Linux x64 + arm64, Android x64 + arm64, each file below 2 GB. Then remove the draft `draft-0`.
 - [ ] Download the APK from that release, install, clear data, start fresh, verify.
 - [ ] Bring `android-host` into `main`.
 - [ ] No-root engine (`rootless/`), Android 11 guest first; the rooted version stays on Android 16. Steps:
-      engine compiles -> guest shell -> servicemanager with our own binder -> zygote -> screen with the phone's GPU -> app.
+      (engine compiles, guest shell: done) -> servicemanager with our own binder -> zygote -> screen with the phone's GPU -> app.
       Tell users about the limit of 32 child processes on Android 12+.
 - [ ] `agent/record.md`: times, results and measurements of the Android and arm64 work; pictures in `agent/recimage/`.
 - [ ] Last: intro video of about 1 minute, narrated with the Codex CLI's text to speech.
@@ -31,6 +34,11 @@ and GPU use. It is published on GitHub, and proven from the published files.
 
 ## State of the no-root engine
 
-`rootless/engine.c` is a first version, never run yet. `rootless/build.sh` compiles it into `~/droidbox-work/rootless/ARCH/`.
+`rootless/engine.c` works on this Linux computer as an ordinary user, x86_64 (2026-12-29): guest shell with uid 0, links, scripts,
+files, signals. 200 program starts take 1.4 s; a walk of /system takes 0.073 s against 0.011 s directly.
+arm64 compiles but has not run. Not yet run inside an Android app. Next: `servicemanager` stops because there is no `/dev/binder`
+(write our own binder); make `/apex/com.android.art` point to `com.android.art.debug`; write `/linkerconfig` with `linkerconfig --target`.
+Start a guest program: `~/droidbox-work/rootless/x86_64/engine 0 ~/droidbox-work/rootless/r11 /system/bin/sh sh -c 'id'`
+`rootless/build.sh` compiles it into `~/droidbox-work/rootless/ARCH/`.
 The unpacked Android 11 guest is `~/droidbox-work/rootless/r11` (its apex modules are plain folders, so nothing needs mounting).
 The app must have targetSdk 28 to run programs from its own data; `/dev/binder`'s manager is taken by the phone, hence our own binder.
