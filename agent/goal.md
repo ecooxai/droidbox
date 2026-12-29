@@ -6,26 +6,23 @@ first open item. Tick items here when they are verified, not when they are writt
 **Goal:** droidbox runs a full Android on Android phones and on Linux, x86_64 and arm64, fast and with low CPU, memory
 and GPU use. It is published on GitHub, and proven from the published files.
 
-## Open
+## Open, in this order
 
-- [ ] Finish the test of the Android app on x86_64 (emulator-5580, guest adb port 5565): input, sound, mic, camera, Chromium with
-      the WebGPU game, Firefox, an open-source game, CPU/RAM, Downloads both ways, Stop, clear data. Fix what it finds.
-      2026-12-29: the tester (Sonnet subagent a61655b52c571d38f) was stopped at the usage limit before it reported; no results yet.
-- [ ] arm64 app on the arm64 emulator (emulator-5584):
-      `PORT=5566 WAIT=600 scripts/android/app.sh emulator-5584 ~/droidbox-work/android/arm64/droidbox-android-arm64.apk`
-      2026-12-29: the emulator itself stopped about 8 minutes into its boot, before the app was installed; cause not looked into.
-      Start it again with `~/droidbox-work/android/arm-up.sh` (`-wipe-data` for a fresh one).
-- [x] (built 2026-12-29; the Linux one is tested, the APK is in `~/droidbox-work/release-work/android/x86_64` and still to test) x86_64 packages from the release image: `DBX_TAG=release scripts/build_android.sh && scripts/build_apk.sh`,
-      `scripts/build_release.sh --package` (not while the x86_64 test uses the current APK)
-- [ ] GitHub release: Linux x64 + arm64, Android x64 + arm64, each file below 2 GB. Then remove the draft `draft-0`.
-- [ ] Download the APK from that release, install, clear data, start fresh, verify.
-- [ ] Bring `android-host` into `main`.
-- [ ] No-root engine (`rootless/`), Android 11 guest first; the rooted version stays on Android 16. Steps:
-      guest shell, own binder, zygote, system services, home screen (software drawing, on Linux as an ordinary user): done 2026-12-29
-      -> fewer services and processes -> run inside an Android app (targetSdk 28) -> screen with the phone's GPU, touch -> sound -> arm64.
-      Tell users about the limit of 32 child processes on Android 12+.
-- [ ] `agent/record.md`: times, results and measurements of the Android and arm64 work; pictures in `agent/recimage/`.
-- [ ] Last: intro video of about 1 minute, narrated with the Codex CLI's text to speech.
+1. [ ] **No-root app with Android 11 (`rootless/`) works well, full and lite; then push.** Works on the x86_64 emulator: install, home,
+   touch, network, adb root, Firefox with 720p video, drawing by the phone's GPU. Still to test: sound and microphone, camera,
+   the child process dialog, Stop, restart, data kept on update, Downloads, Chromium, a game, drawing without GPU (`files/no-gpu`),
+   the lite app, and both roots on Linux again. Measure CPU and RAM in every test.
+   The full version keeps Wi-Fi, Bluetooth and phone parts; lite leaves them out.
+2. [ ] arm64 of it: build all parts with `DBX_ARCH=arm64`, 64-bit media programs from Google's image, test on GitHub's arm64 machine.
+3. [ ] Android 16 lite (`scripts/build_lite.sh`): built, never started.
+4. [ ] Rooted Android 16 app: rebuild; test again: start over adb keeps running after Home, restart with one tap. Fix: a changed Downloads
+   file stays old in the guest; the guest's volume should be full.
+5. [ ] GitHub release: Linux and rooted Android x64 + arm64, no-root Android, lite versions, checksums; each file below 2 GB.
+   Download the APK from it, install, clear data, start fresh, verify. Remove the draft `draft-0`.
+6. [ ] Bring `android-host` into `main`.
+7. [ ] README: no-root app, child process limit of Android 12+, guest programs use the host's network directly, adb without a password on
+   the phone's loopback address.
+8. [ ] Last: intro video of about 1 minute, narrated with the Codex CLI's text to speech.
 
 ## Done
 
@@ -37,8 +34,10 @@ and GPU use. It is published on GitHub, and proven from the published files.
 
 Works on this Linux computer as an ordinary user, x86_64 (2026-12-29): Android 11 boots from empty data to its home screen,
 `sys.boot_completed`=1 after about 8 s, 65 processes, 1.0 GB (PSS). Picture: `recimage/no-root-android11-home.png`.
-Not yet: inside an Android app, touch, the phone's GPU, sound output, network for guest apps. arm64 compiles, has not run.
-The Bluetooth app of the guest crashes and is restarted again and again (no Bluetooth here): leave it out.
+Inside the Android app (x86_64) too, with the phone's GPU. arm64 compiles, has not run.
+GPU: guest ANGLE -> Mesa Venus -> `venus.sock` -> virglrenderer in the app -> the phone's Vulkan driver. Buffers are AHardwareBuffers made
+by `droidbox-gpu`; the guest holds a token for each. `scripts/build_android_gpu.sh` builds the parts.
+Helpers in `~/droidbox-work/rootless/`: `cycle.sh SECONDS` (build, install, boot), `ff.sh URL`, `emumem.sh`, `emucpu.sh`, `stack.py`.
 
 - `rootless/engine.c`: takes the place of each guest program, catches its system calls (seccomp, SIGSYS). File owners are kept in the
   attribute `user.droidbox.owner`; a bind mount of a folder becomes a link; other mounts do nothing.

@@ -59,6 +59,7 @@ struct composer {
     uint32_t sequence;
     /* on an Android phone */
     int phone;
+    int tokens; /* the buffers are droidbox's, with tokens for the phone's */
     uint32_t answered; /* the last frame that the window has shown */
     _Atomic int found; /* a new connection, -1: none */
     struct { buffer_handle_t handle; uint64_t mark; AHardwareBuffer *buffer; } slot[DBX_PHONE_SLOTS];
@@ -222,6 +223,11 @@ static int phone_wait(struct composer *c, uint32_t sequence) {
 }
 
 static void phone_show(struct composer *c, buffer_handle_t h, int fence) {
+    const struct dbx_buffer *own = c->tokens ? dbx_buffer_get(h) : NULL;
+    if (c->tokens && !(own && dbx_buffer_vram_size(own))) {
+        c->dropped++;
+        return;
+    }
     if (c->sock < 0) {
         c->sock = atomic_exchange(&c->found, -1);
         c->answered = c->sequence;
@@ -234,15 +240,14 @@ static void phone_show(struct composer *c, buffer_handle_t h, int fence) {
     uint32_t i = 0, fresh = 0;
     while (i < DBX_PHONE_SLOTS && (c->slot[i].handle != h || c->slot[i].mark != mark)) i++;
     if (i == DBX_PHONE_SLOTS) {
-        AHardwareBuffer *b = ahb_wrap(h, c->width, c->height, HAL_PIXEL_FORMAT_RGBA_8888,
-                                      AHB_SCREEN);
-        if (!b) {
+        AHardwareBuffer *b = own ? NULL : ahb_wrap(h, c->width, c->height, HAL_PIXEL_FORMAT_RGBA_8888, AHB_SCREEN);
+        if (!b && !own) {
             ALOGE("the picture's buffer cannot be shared");
             c->dropped++;
             return;
         }
         i = c->next_slot++ % DBX_PHONE_SLOTS;
-        fresh = 1;
+        fresh = own ? DBX_PHONE_TOKEN : 1;
         if (c->slot[i].buffer) g_ahb.release(c->slot[i].buffer);
         c->slot[i].handle = h;
         c->slot[i].mark = mark;
@@ -253,19 +258,20 @@ static void phone_show(struct composer *c, buffer_handle_t h, int fence) {
     union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } u;
     memset(&u, 0, sizeof(u));
     struct msghdr m = {.msg_iov = &io, .msg_iovlen = 1};
-    if (fence >= 0) {
+    int fd = own ? (fresh ? own->vram_fd : -1) : fence;
+    if (fd >= 0) {
         m.msg_control = u.buf;
         m.msg_controllen = sizeof(u.buf);
         struct cmsghdr *k = CMSG_FIRSTHDR(&m);
         k->cmsg_level = SOL_SOCKET;
         k->cmsg_type = SCM_RIGHTS;
         k->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(k), &fence, sizeof(int));
+        memcpy(CMSG_DATA(k), &fd, sizeof(int));
     }
     /* SurfaceFlinger draws into the oldest of its three buffers next: the one before the frame that is waited for
      * here, which the window has let go of when it shows that frame. */
     if (TEMP_FAILURE_RETRY(sendmsg(c->sock, &m, MSG_NOSIGNAL)) != (ssize_t)sizeof(f) ||
-        (fresh && g_ahb.send(c->slot[i].buffer, c->sock)) || phone_wait(c, f.sequence - 1)) {
+        (fresh == 1 && g_ahb.send(c->slot[i].buffer, c->sock)) || phone_wait(c, f.sequence - 1)) {
         phone_lost(c);
         return;
     }
@@ -418,7 +424,7 @@ static int32_t set_target(hwc2_device_t *d, hwc2_display_t id, buffer_handle_t t
 static int32_t present(hwc2_device_t *d, hwc2_display_t id, int32_t *fence) {
     CHECK_DISPLAY(id);
     struct composer *c = self(d);
-    if (c->phone) {
+    if (c->phone && !c->tokens) {
         if (c->target) phone_show(c, c->target, c->target_fence);
         if (c->target_fence >= 0) close(c->target_fence);
         c->target_fence = -1;
@@ -432,7 +438,9 @@ static int32_t present(hwc2_device_t *d, hwc2_display_t id, int32_t *fence) {
         c->target_fence = -1;
     }
     const struct dbx_buffer *b = dbx_buffer_get(c->target);
-    if (b) {
+    if (c->tokens) {
+        if (c->target) phone_show(c, c->target, -1);
+    } else if (b) {
         /* Locking brings the GPU's picture into the shared memory that the window reads. */
         static const gralloc_module_t *gralloc;
         if (!gralloc) {
@@ -696,7 +704,8 @@ static int hwc_open(const hw_module_t *m, const char *name, hw_device_t **out) {
     c.found = -1;
     char mode[PROP_VALUE_MAX] = "";
     __system_property_get("ro.boot.redroid_gpu_mode", mode);
-    c.phone = !strcmp(mode, "phone");
+    c.tokens = !strcmp(mode, "host") && property_int("ro.boot.droidbox_ahb", 0);
+    c.phone = !strcmp(mode, "phone") || c.tokens;
     pthread_t t;
     if (c.phone) {
         if (pthread_create(&t, NULL, phone_connect_thread, &c)) return -ENOMEM;

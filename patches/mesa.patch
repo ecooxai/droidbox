@@ -29,7 +29,7 @@ index ff48d2403d5..9949287ccdb 100644
    'vn_host_copy.c',
    'vn_icd.c',
 diff --git a/src/virtio/vulkan/vn_android.c b/src/virtio/vulkan/vn_android.c
-index 3ac6738c5e6..00ccd1dde5d 100644
+index 3ac6738c5e6..c2c8d177a9b 100644
 --- a/src/virtio/vulkan/vn_android.c
 +++ b/src/virtio/vulkan/vn_android.c
 @@ -14,37 +14,61 @@
@@ -100,7 +100,7 @@ index 3ac6738c5e6..00ccd1dde5d 100644
 +      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
 +      .pNext = &import_info,
 +      .allocationSize = dbx_buffer_vram_size(buf),
-+      .memoryTypeIndex = buf->vram_type,
++      .memoryTypeIndex = DBX_VRAM_TYPE(buf->vram_type),
 +   };
 +   VkDeviceMemory mem;
 +   VkResult result =
@@ -224,7 +224,7 @@ index 3ac6738c5e6..00ccd1dde5d 100644
 -   if (result != VK_SUCCESS)
 -      return result;
 +   const int dma_buf_fd = buf->vram_fd;
-+   const uint32_t mem_type_bits = 1u << buf->vram_type;
++   const uint32_t mem_type_bits = 1u << DBX_VRAM_TYPE(buf->vram_type);
  
     const VkMemoryDedicatedAllocateInfo *dedicated_info =
        vk_find_struct_const(alloc_info->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
@@ -2399,10 +2399,115 @@ index e7bdc617d14..4ce02478f9a 100644
      * emulation is needed. To be noted that the emulation is a workaround for
      * Android 14+ UI framework and it does not handle wait-before-signal.
 diff --git a/src/virtio/vulkan/vn_renderer_vtest.c b/src/virtio/vulkan/vn_renderer_vtest.c
-index 298ebd6a00b..617980b9b3d 100644
+index 298ebd6a00b..d0c189a286c 100644
 --- a/src/virtio/vulkan/vn_renderer_vtest.c
 +++ b/src/virtio/vulkan/vn_renderer_vtest.c
-@@ -744,6 +744,67 @@ vtest_bo_create_from_device_memory(
+@@ -40,6 +40,8 @@ struct vtest_bo {
+    uint32_t blob_flags;
+    /* might be closed after mmap */
+    int res_fd;
++   /* droidbox: where the memory starts in the fd */
++   uint64_t map_offset;
+ };
+ 
+ struct vtest_sync {
+@@ -323,7 +325,8 @@ vtest_vcmd_resource_create_blob(struct vtest *vtest,
+                                 uint32_t flags,
+                                 VkDeviceSize size,
+                                 vn_object_id blob_id,
+-                                int *res_fd)
++                                int *res_fd,
++                                uint64_t *map_offset)
+ {
+    uint32_t vtest_hdr[VTEST_HDR_SIZE];
+    uint32_t vcmd_res_create_blob[VCMD_RES_CREATE_BLOB_SIZE];
+@@ -344,17 +347,45 @@ vtest_vcmd_resource_create_blob(struct vtest *vtest,
+    vtest_write(vtest, vcmd_res_create_blob, sizeof(vcmd_res_create_blob));
+ 
+    vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
+-   assert(vtest_hdr[VTEST_CMD_LEN] == 1);
++   assert(vtest_hdr[VTEST_CMD_LEN] == 1 || vtest_hdr[VTEST_CMD_LEN] == 3);
+    assert(vtest_hdr[VTEST_CMD_ID] == VCMD_RESOURCE_CREATE_BLOB);
+ 
+    uint32_t res_id;
+    vtest_read(vtest, &res_id, sizeof(res_id));
+ 
++   /* droidbox: an offset follows if the memory is not at the fd's beginning */
++   uint32_t offset[2] = { 0 };
++   if (vtest_hdr[VTEST_CMD_LEN] == 3)
++      vtest_read(vtest, offset, sizeof(offset));
++   *map_offset = offset[0] | (uint64_t)offset[1] << 32;
++
+    *res_fd = vtest_receive_fd(vtest);
+ 
+    return res_id;
+ }
+ 
++/* droidbox: the offset does not need to be at a page's start */
++static void *
++vtest_mmap(void *placed_addr, size_t size, int fd, uint64_t offset)
++{
++   const size_t delta = offset & (getpagesize() - 1);
++   if (placed_addr && delta) {
++      errno = EINVAL;
++      return MAP_FAILED;
++   }
++   char *ptr =
++      mmap(placed_addr, size + delta, PROT_READ | PROT_WRITE,
++           MAP_SHARED | (placed_addr ? MAP_FIXED : 0), fd, offset - delta);
++   return ptr == MAP_FAILED ? MAP_FAILED : ptr + delta;
++}
++
++static void
++vtest_munmap(void *ptr, size_t size)
++{
++   const size_t delta = (uintptr_t)ptr & (getpagesize() - 1);
++   munmap((char *)ptr - delta, size + delta);
++}
++
+ static void
+ vtest_vcmd_resource_unref(struct vtest *vtest, uint32_t res_id)
+ {
+@@ -645,8 +676,7 @@ vtest_bo_map(struct vn_renderer *renderer,
+        * lie.
+        */
+       void *ptr =
+-         mmap(placed_addr, bo->base.mmap_size, PROT_READ | PROT_WRITE,
+-              MAP_SHARED | (placed_addr ? MAP_FIXED : 0), bo->res_fd, 0);
++         vtest_mmap(placed_addr, bo->base.mmap_size, bo->res_fd, bo->map_offset);
+       if (ptr == MAP_FAILED) {
+          vn_log(vtest->instance, "failed to mmap %d of size %zu rw: %s",
+                 bo->res_fd, bo->base.mmap_size, strerror(errno));
+@@ -679,7 +709,7 @@ vtest_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
+    struct vtest_bo *bo = (struct vtest_bo *)_bo;
+ 
+    if (bo->base.mmap_ptr)
+-      munmap(bo->base.mmap_ptr, bo->base.mmap_size);
++      vtest_munmap(bo->base.mmap_ptr, bo->base.mmap_size);
+    if (bo->res_fd >= 0)
+       close(bo->res_fd);
+ 
+@@ -723,8 +753,10 @@ vtest_bo_create_from_device_memory(
+       vtest_vcmd_submit_cmd2(vtest, batch);
+ 
+    int res_fd;
++   uint64_t map_offset;
+    uint32_t res_id = vtest_vcmd_resource_create_blob(
+-      vtest, VCMD_BLOB_TYPE_HOST3D, blob_flags, size, mem_id, &res_fd);
++      vtest, VCMD_BLOB_TYPE_HOST3D, blob_flags, size, mem_id, &res_fd,
++      &map_offset);
+    assert(res_id > 0 && res_fd >= 0);
+    mtx_unlock(&vtest->sock_mutex);
+ 
+@@ -736,6 +768,7 @@ vtest_bo_create_from_device_memory(
+          .mmap_size = size,
+       },
+       .res_fd = res_fd,
++      .map_offset = map_offset,
+       .blob_flags = blob_flags,
+    };
+ 
+@@ -744,6 +777,67 @@ vtest_bo_create_from_device_memory(
     return VK_SUCCESS;
  }
  
@@ -2470,7 +2575,34 @@ index 298ebd6a00b..617980b9b3d 100644
  static void
  vtest_shmem_destroy_now(struct vn_renderer *renderer,
                          struct vn_renderer_shmem *_shmem)
-@@ -865,6 +926,25 @@ vtest_wait(struct vn_renderer *renderer, const struct vn_renderer_wait *wait)
+@@ -751,7 +845,7 @@ vtest_shmem_destroy_now(struct vn_renderer *renderer,
+    struct vtest *vtest = (struct vtest *)renderer;
+    struct vtest_shmem *shmem = (struct vtest_shmem *)_shmem;
+ 
+-   munmap(shmem->base.mmap_ptr, shmem->base.mmap_size);
++   vtest_munmap(shmem->base.mmap_ptr, shmem->base.mmap_size);
+ 
+    mtx_lock(&vtest->sock_mutex);
+    vtest_vcmd_resource_unref(vtest, shmem->base.res_id);
+@@ -784,14 +878,15 @@ vtest_shmem_create(struct vn_renderer *renderer, size_t size)
+ 
+    mtx_lock(&vtest->sock_mutex);
+    int res_fd;
++   uint64_t map_offset;
+    uint32_t res_id = vtest_vcmd_resource_create_blob(
+       vtest, vtest->shmem_blob_mem, VCMD_BLOB_FLAG_MAPPABLE, size, 0,
+-      &res_fd);
++      &res_fd, &map_offset);
+    assert(res_id > 0 && res_fd >= 0);
+    mtx_unlock(&vtest->sock_mutex);
+ 
+    void *ptr =
+-      mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, res_fd, 0);
++      vtest_mmap(NULL, size, res_fd, map_offset);
+    close(res_fd);
+    if (ptr == MAP_FAILED) {
+       mtx_lock(&vtest->sock_mutex);
+@@ -865,6 +960,25 @@ vtest_wait(struct vn_renderer *renderer, const struct vn_renderer_wait *wait)
     return result;
  }
  
@@ -2496,7 +2628,7 @@ index 298ebd6a00b..617980b9b3d 100644
  static VkResult
  vtest_submit(struct vn_renderer *renderer,
               const struct vn_renderer_submit_batch *batch)
-@@ -886,8 +966,8 @@ vtest_init_renderer_info(struct vtest *vtest)
+@@ -886,8 +1000,8 @@ vtest_init_renderer_info(struct vtest *vtest)
     info->pci.vendor_id = VTEST_PCI_VENDOR_ID;
     info->pci.device_id = VTEST_PCI_DEVICE_ID;
  
@@ -2507,7 +2639,7 @@ index 298ebd6a00b..617980b9b3d 100644
     info->has_timeline_sync = !VN_PERF(NO_TIMELINE_SYNC);
     info->has_implicit_fencing = false;
  
-@@ -983,6 +1063,10 @@ static VkResult
+@@ -983,6 +1097,10 @@ static VkResult
  vtest_init(struct vtest *vtest)
  {
     const char *socket_name = os_get_option("VTEST_SOCKET_NAME");
@@ -2518,7 +2650,7 @@ index 298ebd6a00b..617980b9b3d 100644
  
     util_sparse_array_init(&vtest->shmem_array, sizeof(struct vtest_shmem),
                            1024);
-@@ -1032,7 +1116,7 @@ vtest_init(struct vtest *vtest)
+@@ -1032,7 +1150,7 @@ vtest_init(struct vtest *vtest)
  
     vtest->base.bo_ops.create_from_device_memory =
        vtest_bo_create_from_device_memory;
@@ -2527,7 +2659,7 @@ index 298ebd6a00b..617980b9b3d 100644
     vtest->base.bo_ops.destroy = vtest_bo_destroy;
     vtest->base.bo_ops.export_dma_buf = vtest_bo_export_dma_buf;
     vtest->base.bo_ops.export_sync_file =
-@@ -1044,7 +1128,7 @@ vtest_init(struct vtest *vtest)
+@@ -1044,7 +1162,7 @@ vtest_init(struct vtest *vtest)
     vtest->base.sync_ops.create = vtest_sync_create;
     vtest->base.sync_ops.create_from_syncobj = NULL;
     vtest->base.sync_ops.destroy = vtest_sync_destroy;
@@ -2537,7 +2669,7 @@ index 298ebd6a00b..617980b9b3d 100644
     vtest->base.sync_ops.read = vtest_sync_read;
     vtest->base.sync_ops.write = vtest_sync_write;
 diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
-index 08ba58d8f14..0a5e3533525 100644
+index 08ba58d8f14..dae0f54f192 100644
 --- a/src/vulkan/runtime/vk_android.c
 +++ b/src/vulkan/runtime/vk_android.c
 @@ -39,6 +39,7 @@
@@ -2548,7 +2680,7 @@ index 08ba58d8f14..0a5e3533525 100644
  #include "util/log.h"
  #include "util/os_file.h"
  #include "util/u_gralloc/u_gralloc.h"
-@@ -1095,6 +1096,28 @@ get_ahb_buffer_format_properties2(
+@@ -1095,6 +1096,32 @@ get_ahb_buffer_format_properties2(
      * format is not in the Equivalence table.
      */
  
@@ -2557,6 +2689,10 @@ index 08ba58d8f14..0a5e3533525 100644
 +   if (dbx) {
 +      switch (dbx->real_format) {
 +      case HAL_PIXEL_FORMAT_YV12:
++         if (dbx->vram_type & DBX_VRAM_AS_RGBA) {
++            external_format = VK_FORMAT_R8G8B8A8_UNORM;
++            break;
++         }
 +         external_format = VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM;
 +         p->suggestedYcbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601;
 +         p->suggestedYcbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
@@ -2577,7 +2713,7 @@ index 08ba58d8f14..0a5e3533525 100644
     struct u_gralloc_buffer_handle gr_handle = {
        .handle = AHardwareBuffer_getNativeHandle(buffer),
        .pixel_stride = desc.stride,
-@@ -1252,6 +1275,16 @@ vk_common_GetAndroidHardwareBufferPropertiesANDROID(
+@@ -1252,6 +1279,16 @@ vk_common_GetAndroidHardwareBufferPropertiesANDROID(
  
     const native_handle_t *handle = AHardwareBuffer_getNativeHandle(buffer);
     assert(handle && handle->numFds > 0);
@@ -2587,7 +2723,7 @@ index 08ba58d8f14..0a5e3533525 100644
 +      if (!dbx_buffer_vram_size(dbx))
 +         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 +      pProperties->allocationSize = dbx_buffer_vram_size(dbx);
-+      pProperties->memoryTypeBits = 1u << dbx->vram_type;
++      pProperties->memoryTypeBits = 1u << DBX_VRAM_TYPE(dbx->vram_type);
 +      return VK_SUCCESS;
 +   }
 +

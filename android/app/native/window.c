@@ -18,12 +18,14 @@
 #include <unistd.h>
 
 #include "app.h"
+#include "droidbox_ahb.h"
 #include "droidbox_display.h"
 
 static char g_dir[100];
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER; /* everything below */
 static ANativeWindow *g_window;
-static ASurfaceControl *g_layer;
+/* Counted here, because ASurfaceControl_acquire only came with Android 12 */
+static struct layer { ASurfaceControl *control; int users; } *g_layer;
 static int g_width, g_height; /* of the window */
 static int g_display = -1;
 static unsigned g_connection; /* counts them, so that a late answer does not go to the next one */
@@ -59,8 +61,15 @@ int serve(const char *name, int type) {
 struct shown {
     unsigned connection;
     uint32_t sequence;
-    ASurfaceControl *layer;
+    struct layer *layer;
 };
+
+/* Needs the lock */
+static void leave_layer(struct layer *l) {
+    if (--l->users) return;
+    ASurfaceControl_release(l->control);
+    free(l);
+}
 
 static void answer(unsigned connection, uint32_t sequence) {
     struct dbx_frame_done d = {sequence};
@@ -72,14 +81,16 @@ static void answer(unsigned connection, uint32_t sequence) {
 /* The frame is on the screen: the one before it is free once its fence says so. */
 static void on_shown(void *context, ASurfaceTransactionStats *stats) {
     struct shown *w = context;
-    int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, w->layer);
+    int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, w->layer->control);
     if (fence >= 0) {
         struct pollfd p = {.fd = fence, .events = POLLIN};
         poll(&p, 1, 200);
         close(fence);
     }
     answer(w->connection, w->sequence);
-    ASurfaceControl_release(w->layer);
+    pthread_mutex_lock(&g_lock);
+    leave_layer(w->layer);
+    pthread_mutex_unlock(&g_lock);
     free(w);
 }
 
@@ -93,10 +104,13 @@ static float upright(int *w, int *h) {
 }
 
 static void need_layer(void) {
-    if (g_layer || !g_window || !(g_layer = ASurfaceControl_createFromWindow(g_window, "droidbox"))) return;
+    ASurfaceControl *control = g_layer || !g_window ? NULL : ASurfaceControl_createFromWindow(g_window, "droidbox");
+    if (!control) return;
+    g_layer = malloc(sizeof(*g_layer));
+    *g_layer = (struct layer){control, 1};
     ASurfaceTransaction *t = ASurfaceTransaction_create();
-    ASurfaceTransaction_setVisibility(t, g_layer, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
-    ASurfaceTransaction_setBufferTransparency(t, g_layer, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+    ASurfaceTransaction_setVisibility(t, control, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+    ASurfaceTransaction_setBufferTransparency(t, control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
 }
@@ -148,7 +162,7 @@ static int show(const struct dbx_phone_frame *f, int fence, int tell) {
     need_layer();
     if (!g_layer || !f->width || !g_slot[f->slot]) return -1;
     ASurfaceTransaction *t = ASurfaceTransaction_create();
-    ASurfaceTransaction_setBuffer(t, g_layer, g_slot[f->slot], fence);
+    ASurfaceTransaction_setBuffer(t, g_layer->control, g_slot[f->slot], fence);
     static const int32_t back[] = {ANATIVEWINDOW_TRANSFORM_IDENTITY, ANATIVEWINDOW_TRANSFORM_ROTATE_270,
                                    ANATIVEWINDOW_TRANSFORM_ROTATE_180, ANATIVEWINDOW_TRANSFORM_ROTATE_90};
     int w, h;
@@ -157,18 +171,24 @@ static int show(const struct dbx_phone_frame *f, int fence, int tell) {
     h = h * k + .5f;
     ARect from = {0, 0, f->width, f->height};
     ARect to = {(g_width - w) / 2, (g_height - h) / 2, (g_width + w) / 2, (g_height + h) / 2};
-    ASurfaceTransaction_setGeometry(t, g_layer, &from, &to, back[g_turn]);
+    ASurfaceTransaction_setGeometry(t, g_layer->control, &from, &to, back[g_turn]);
     if (tell) {
         struct shown *c = malloc(sizeof(*c));
         *c = (struct shown){g_connection, f->sequence, g_layer};
-#if __ANDROID_API__ >= 31 /* the app that needs no root also runs on 11, and has guests that send shared memory */
-        ASurfaceControl_acquire(g_layer);
-#endif
+        g_layer->users++;
         ASurfaceTransaction_setOnComplete(t, c, on_shown);
     }
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
     return 0;
+}
+
+/* Only for the display's thread */
+static AHardwareBuffer *buffer_of(int token) {
+    static int service = -1;
+    char path[sizeof(g_dir) + sizeof(DBX_GPU_SOCKET) + 1];
+    snprintf(path, sizeof(path), "%s/%s", g_dir, DBX_GPU_SOCKET);
+    return dbx_ahb_of_token(&service, path, token);
 }
 
 static void picture(int s) {
@@ -194,11 +214,16 @@ static void picture(int s) {
         AHardwareBuffer *b = NULL;
         int fine = n == (ssize_t)sizeof(f) && f.magic == DBX_PHONE_MAGIC && f.slot < DBX_PHONE_SLOTS && f.width &&
                    f.height && f.width <= 16384 && f.height <= 16384;
-        if (fine && f.fresh && AHardwareBuffer_recvHandleFromUnixSocket(s, &b)) {
-            LOGE("the guest's picture is not usable here");
+        if (fine && f.fresh == DBX_PHONE_TOKEN && fence >= 0) {
+            b = buffer_of(fence);
+            close(fence);
+            fence = -1;
+            if (!b) fine = 0;
+        } else if (fine && f.fresh && AHardwareBuffer_recvHandleFromUnixSocket(s, &b)) {
             fine = 0;
         }
         if (!fine) {
+            LOGE("the guest's picture is not usable here");
             if (fence >= 0) close(fence);
             return;
         }
@@ -251,7 +276,7 @@ static void *display_thread(void *arg) {
 
 static void set_surface(ANativeWindow *w, int width, int height) {
     pthread_mutex_lock(&g_lock);
-    if (g_layer) ASurfaceControl_release(g_layer);
+    if (g_layer) leave_layer(g_layer);
     if (g_window) ANativeWindow_release(g_window);
     g_layer = NULL;
     g_window = w;

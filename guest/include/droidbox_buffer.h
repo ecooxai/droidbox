@@ -7,6 +7,8 @@
 #include <cutils/native_handle.h>
 #include <stdint.h>
 
+#include "droidbox_gpu.h"
+
 #define DBX_BUFFER_MAGIC 0x44425832 /* "DBX2" */
 
 struct dbx_buffer {
@@ -23,7 +25,7 @@ struct dbx_buffer {
     int byte_stride;
     int size;
     int vram_size_lo, vram_size_hi; /* 0: no GPU image */
-    int vram_type;       /* index of the Vulkan memory type */
+    int vram_type;       /* index of the Vulkan memory type, and DBX_VRAM_AS_RGBA */
     /* ints; only valid in the process whose pid is `owner` */
     int owner;
     int map_lo, map_hi;

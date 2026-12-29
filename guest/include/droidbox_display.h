@@ -24,9 +24,12 @@ struct dbx_frame_done {
 /* On an Android phone the picture is a buffer of the phone's own allocator. The guest sends the frame with the fence of
  * the GPU's work as SCM_RIGHTS, if there is one; `slot` names one of a few buffers that the host keeps. When `fresh`,
  * AHardwareBuffer_sendHandleToUnixSocket follows with the buffer for the slot. The answer is struct dbx_frame_done,
- * once the frame is on the screen and the buffer of the one before it is free. */
+ * once the frame is on the screen and the buffer of the one before it is free.
+ * A guest whose buffers droidbox-gpu made waits for the GPU itself and sends no fence. When `fresh` is DBX_PHONE_TOKEN,
+ * the buffer's token (droidbox_gpu.h) comes as SCM_RIGHTS, and nothing follows. */
 #define DBX_PHONE_MAGIC 0x44425850 /* "DBXP" */
 #define DBX_PHONE_SLOTS 8
+#define DBX_PHONE_TOKEN 2
 struct dbx_phone_frame {
     uint32_t magic;
     uint32_t sequence;

@@ -93,9 +93,9 @@ int gpu_alloc(struct dbx_buffer *b) {
     int fd = -1;
     int e = call(&q, NULL, 0, &r, &fd);
     if (e || r.status != DBX_GPU_OK || fd < 0 || !r.vram_size) {
+        ALOGE("no GPU image for %dx%d format %d: %s, fd %d, %llu bytes", b->width, b->height, b->real_format,
+              e ? strerror(-e) : r.status != DBX_GPU_OK ? "refused by the host" : "bad reply", fd, (unsigned long long)r.vram_size);
         if (fd >= 0) close(fd);
-        ALOGE("no GPU image for %dx%d format %d: %s", b->width, b->height, b->real_format,
-              e ? strerror(-e) : "refused by the host");
         return e ? e : -ENOMEM;
     }
     b->vram_fd = fd;

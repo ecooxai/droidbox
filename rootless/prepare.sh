@@ -109,6 +109,24 @@ find "$R/system" -type d \( -path '*/oat/x86' -o -path '*/oat/arm' \) -prune -ex
 # The screen, sound and input of the window on the host
 L=${DBX_WORK:-$HOME/droidbox-work}/out/${abi/arm64-v8a/arm64}/vendor
 cp "$L"/lib64/hw/{gralloc,hwcomposer,audio.primary}.droidbox.so "$R/vendor/lib64/hw/"
+# Drawing on the phone's GPU: OpenGL by ANGLE and Vulkan by Mesa's Venus, which talks to the renderer beside the guest
+A=${DBX_WORK:-$HOME/droidbox-work}/rootfs$([ $abi = x86_64 ] || echo -arm64)/system/lib64
+cp "$A"/lib{EGL,GLESv1_CM,GLESv2}_angle.so "$R/vendor/lib64/egl/"
+cp "$L/lib64/hw/vulkan.virtio.so" "$R/vendor/lib64/hw/"; cp "$A/libdrm.so" "$R/vendor/lib64/"
+rm -f "$R"/vendor/lib64/egl/lib*_mesa.so "$R"/vendor/lib64/hw/vulkan.lvp.so "$R"/vendor/lib64/hw/gralloc.{cros,gbm,redroid,default}.so
+cat > "$R/vendor/bin/gpu_config.sh" <<'SH'
+#!/system/bin/sh
+# Called by redroid's init script before SurfaceFlinger starts
+if [ "$(getprop ro.boot.redroid_gpu_mode)" = host ]; then
+    setprop ro.hardware.egl angle
+    setprop ro.hardware.vulkan virtio
+    # libvulkan waits for this property, which SurfaceFlinger sets only once it can draw: it would wait for itself
+    setprop service.sf.present_timestamp 0
+else
+    setprop ro.hardware.egl swiftshader
+    setprop ro.hardware.vulkan pastel
+fi
+SH
 mkdir -p "$R/vendor/framework" "$R/dev/droidbox"; cp "$L/framework/droidbox-agent.jar" "$R/vendor/framework/"
 # A part of the system server, which shows the host's network to Android; see rootless/guest/services
 S=${DBX_WORK:-$HOME/droidbox-work}/rootless/services

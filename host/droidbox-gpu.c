@@ -2,6 +2,10 @@
  * memory that the guest's CPU sees. The guest's Vulkan (through virglrenderer) imports the same images.
  *
  * usage: droidbox-gpu DIRECTORY   (listens on DIRECTORY/gpu.sock)
+ *        droidbox-gpu --check     (Android: whether this phone can do it)
+ *
+ * On an Android phone, where drivers export no opaque fds, the buffers are the phone's own hardware buffers, and the
+ * guest gets tokens for them; see droidbox_gpu.h.
  *
  * Messages come from the guest and are not trusted. */
 #define _GNU_SOURCE
@@ -17,6 +21,15 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#define VK_USE_PLATFORM_ANDROID_KHR
+#include <android/hardware_buffer.h>
+#include <libyuv.h>
+#include <sys/epoll.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include "droidbox_mapfd.h"
+#endif
 #include <vulkan/vulkan.h>
 
 #include "droidbox_gpu.h"
@@ -25,6 +38,11 @@
 #define MAX_BUFFERS 65536 /* for one connection */
 #define IMAGE_USAGE (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
 #define OPAQUE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+#ifdef __ANDROID__
+#define SHARED VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID
+#else
+#define SHARED OPAQUE
+#endif
 
 static VkPhysicalDevice g_gpu;
 static VkPhysicalDeviceMemoryProperties g_types;
@@ -32,7 +50,11 @@ static VkDevice g_dev;
 static VkQueue g_queue;
 static pthread_mutex_t g_queue_lock = PTHREAD_MUTEX_INITIALIZER;
 static VkDeviceSize g_host_align;
+#ifdef __ANDROID__
+static PFN_vkGetAndroidHardwareBufferPropertiesANDROID g_ahb_properties;
+#else
 static PFN_vkGetMemoryFdKHR g_get_fd;
+#endif
 static PFN_vkGetMemoryHostPointerPropertiesEXT g_host_pointer;
 
 struct format {
@@ -63,7 +85,10 @@ struct buffer {
     size_t size;
     VkBuffer linear;
     VkDeviceMemory linear_mem;
+    int converted;  /* YV12 for the guest, RGBA for the GPU */
     void *staging;  /* when the driver cannot use the guest's memory directly */
+    ino_t memfd, token; /* which buffer of the guest this is */
+    uint32_t hal;       /* its format there */
     struct buffer *next;
 };
 
@@ -82,8 +107,9 @@ static int memory_type(uint32_t bits, VkMemoryPropertyFlags flags) {
     return -1;
 }
 
+/* REQ is NULL for the image of a hardware buffer, whose requirements only the buffer tells. */
 static VkImage make_image(uint32_t w, uint32_t h, VkFormat f, VkMemoryRequirements *req) {
-    VkExternalMemoryImageCreateInfo ext = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = OPAQUE};
+    VkExternalMemoryImageCreateInfo ext = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = SHARED};
     VkImageCreateInfo info = {
         VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ext, .imageType = VK_IMAGE_TYPE_2D, .format = f,
         .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = 1,
@@ -91,7 +117,7 @@ static VkImage make_image(uint32_t w, uint32_t h, VkFormat f, VkMemoryRequiremen
     };
     VkImage image;
     if (vkCreateImage(g_dev, &info, NULL, &image)) return VK_NULL_HANDLE;
-    vkGetImageMemoryRequirements(g_dev, image, req);
+    if (req) vkGetImageMemoryRequirements(g_dev, image, req);
     return image;
 }
 
@@ -153,10 +179,23 @@ static uint32_t regions(uint32_t w, uint32_t h, uint32_t stride, const struct fo
     return 3;
 }
 
+#ifdef __ANDROID__
+static void convert(struct buffer *b) {
+    int stride = b->stride, half = align(b->stride / 2, 16);
+    const uint8_t *y = b->shared, *cr = y + (size_t)stride * b->height, *cb = cr + (size_t)half * (b->height / 2);
+    I420ToABGR(y, stride, cb, half, cr, half, b->staging, b->width * 4, b->width, b->height);
+}
+#else
+static void convert(struct buffer *b) { (void)b; }
+#endif
+
 static int copy(struct client *k, struct buffer *b, int to_vram) {
     VkBufferImageCopy r[3];
-    uint32_t n = regions(b->width, b->height, b->stride, &b->format, r);
-    if (to_vram && b->staging) memcpy(b->staging, b->shared, b->size);
+    uint32_t n = b->converted ? regions(b->width, b->height, b->width, &(struct format){.bytes = 4}, r)
+                              : regions(b->width, b->height, b->stride, &b->format, r);
+    if (b->converted && !to_vram) return 0; /* nobody but the CPU writes these, and it sees what it wrote */
+    if (b->converted) convert(b);
+    else if (to_vram && b->staging) memcpy(b->staging, b->shared, b->size);
     if (begin(k)) return -1;
     if (to_vram) {
         barrier(k->cmd, b->image, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -178,6 +217,179 @@ static int copy(struct client *k, struct buffer *b, int to_vram) {
 
 /* --- requests ------------------------------------------------------------------------------ */
 
+/* A new buffer is black, and shows nothing of whatever used the memory before. */
+static int clear(struct client *k, VkImage image, int color) {
+    if (begin(k)) return -1;
+    barrier(k->cmd, image, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT);
+    if (color) {
+        VkClearColorValue zero = {0};
+        VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(k->cmd, image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
+    }
+    barrier(k->cmd, image, 0, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT);
+    return finish(k);
+}
+
+#ifdef __ANDROID__
+/* Buffers that the guest has a token of */
+static struct token {
+    ino_t file;
+    int end;
+    AHardwareBuffer *ahb;
+    struct buffer *idle; /* Codecs open and close their buffers for each picture, and opening one takes the driver long */
+    struct token *next;
+} *g_tokens;
+static pthread_mutex_t g_tokens_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_watch = -1;
+
+static void destroy(struct buffer *b);
+
+static void *watch_tokens(void *arg) {
+    (void)arg;
+    for (;;) {
+        struct epoll_event e[32];
+        int n = epoll_wait(g_watch, e, 32, -1);
+        for (int i = 0; i < n; i++) {
+            struct token *t = e[i].data.ptr;
+            if (!(e[i].events & (EPOLLHUP | EPOLLERR))) continue;
+            pthread_mutex_lock(&g_tokens_lock);
+            struct token **p = &g_tokens;
+            while (*p != t) p = &(*p)->next;
+            *p = t->next;
+            pthread_mutex_unlock(&g_tokens_lock);
+            close(t->end);
+            if (t->idle) destroy(t->idle);
+            AHardwareBuffer_release(t->ahb);
+            free(t);
+        }
+    }
+    return NULL;
+}
+
+/* Takes the buffer over when it succeeds */
+static int make_token(AHardwareBuffer *ahb) {
+    int s[2];
+    struct stat st;
+    struct token *t = calloc(1, sizeof(*t));
+    if (!t || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, s)) {
+        free(t);
+        return -1;
+    }
+    fstat(s[0], &st);
+    *t = (struct token){st.st_ino, s[1], ahb, NULL, NULL};
+    struct epoll_event e = {.events = 0, .data.ptr = t}; /* hanging up is always told */
+    pthread_mutex_lock(&g_tokens_lock);
+    int bad = epoll_ctl(g_watch, EPOLL_CTL_ADD, s[1], &e);
+    if (!bad) {
+        t->next = g_tokens;
+        g_tokens = t;
+    }
+    pthread_mutex_unlock(&g_tokens_lock);
+    if (!bad) return s[0];
+    close(s[0]);
+    close(s[1]);
+    free(t);
+    return -1;
+}
+
+static AHardwareBuffer *of_token(int fd) {
+    struct stat st;
+    AHardwareBuffer *b = NULL;
+    if (fd < 0 || fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return NULL;
+    pthread_mutex_lock(&g_tokens_lock);
+    for (struct token *t = g_tokens; t && !b; t = t->next) if (t->file == st.st_ino) b = t->ahb;
+    if (b) AHardwareBuffer_acquire(b);
+    pthread_mutex_unlock(&g_tokens_lock);
+    return b;
+}
+
+/* A buffer that the guest opened before, or NULL */
+static struct buffer *take_idle(const struct dbx_gpu_request *q, ino_t memfd, ino_t token) {
+    struct buffer *b = NULL;
+    pthread_mutex_lock(&g_tokens_lock);
+    struct token *t = g_tokens;
+    while (t && t->file != token) t = t->next;
+    if (t && t->idle && t->idle->memfd == memfd && t->idle->size == q->size && t->idle->width == q->width &&
+        t->idle->height == q->height && t->idle->stride == q->stride && t->idle->hal == q->format) {
+        b = t->idle;
+        t->idle = NULL;
+    }
+    pthread_mutex_unlock(&g_tokens_lock);
+    return b;
+}
+
+/* Keeps the buffer for take_idle until the guest gives up its last token */
+static int put_idle(struct buffer *b) {
+    pthread_mutex_lock(&g_tokens_lock);
+    struct token *t = g_tokens;
+    while (t && t->file != b->token) t = t->next;
+    int kept = t && !t->idle;
+    if (kept) t->idle = b;
+    pthread_mutex_unlock(&g_tokens_lock);
+    return kept;
+}
+
+static VkFormat stored_as(const struct format *f) { return f->bytes ? f->vk : VK_FORMAT_R8G8B8A8_UNORM; }
+
+static int failed(const char *what, int error) {
+    static _Atomic int told;
+    if (told++ < 20) fprintf(stderr, "droidbox-gpu: %s: error %d\n", what, error);
+    return error;
+}
+
+/* An image with the buffer as its memory, which keeps the buffer */
+static VkImage image_of(AHardwareBuffer *ahb, uint32_t w, uint32_t h, VkFormat vk, VkDeviceMemory *mem, uint64_t *size) {
+    VkAndroidHardwareBufferPropertiesANDROID p = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
+    int e = g_ahb_properties(g_dev, ahb, &p);
+    if (e) return failed("properties of a hardware buffer", e), VK_NULL_HANDLE;
+    VkImage image = make_image(w, h, vk, NULL);
+    if (!image) return failed("image", -1), VK_NULL_HANDLE;
+    int type = memory_type(p.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type < 0) type = memory_type(p.memoryTypeBits, 0);
+    VkMemoryDedicatedAllocateInfo ded = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = image};
+    VkImportAndroidHardwareBufferInfoANDROID im = {VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, &ded, ahb};
+    VkMemoryAllocateInfo a = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &im, p.allocationSize, (uint32_t)type};
+    *mem = VK_NULL_HANDLE;
+    *size = p.allocationSize;
+    e = type < 0 ? -1 : vkAllocateMemory(g_dev, &a, NULL, mem);
+    if (!e && !(e = vkBindImageMemory(g_dev, image, *mem, 0))) return image;
+    failed("memory of a hardware buffer", e);
+    vkDestroyImage(g_dev, image, NULL);
+    if (*mem) vkFreeMemory(g_dev, *mem, NULL);
+    *mem = VK_NULL_HANDLE;
+    return VK_NULL_HANDLE;
+}
+
+static int allocate(struct client *k, const struct dbx_gpu_request *q, struct dbx_gpu_reply *r) {
+    struct format f;
+    if (!q->width || !q->height || q->width > MAX_DIM || q->height > MAX_DIM || !find_format(q->format, &f)) return -1;
+    /* With opaque alpha or not is up to whoever shows it */
+    uint32_t kind = !f.bytes || f.vk == VK_FORMAT_R8G8B8A8_UNORM ? AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM : q->format;
+    AHardwareBuffer_Desc d = {.width = q->width, .height = q->height, .layers = 1, .format = kind,
+        .usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
+                 (f.bytes ? AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY : 0)};
+    AHardwareBuffer *ahb;
+    if (AHardwareBuffer_allocate(&d, &ahb)) { /* the screen may not take each kind */
+        d.usage &= ~AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+        int e = AHardwareBuffer_allocate(&d, &ahb);
+        if (e) return failed("hardware buffer", e), -1;
+    }
+    VkDeviceMemory mem;
+    int fd = -1;
+    VkImage image = image_of(ahb, q->width, q->height, stored_as(&f), &mem, &r->vram_size);
+    if (image && !clear(k, image, 1)) fd = make_token(ahb);
+    if (image) {
+        vkDestroyImage(g_dev, image, NULL);
+        vkFreeMemory(g_dev, mem, NULL);
+        if (fd < 0) failed("clearing or a token", errno);
+    }
+    if (fd < 0) AHardwareBuffer_release(ahb);
+    /* Some drivers tell no size (the emulator's). The guest only wants one that fits; the whole buffer is imported. */
+    if (!r->vram_size) r->vram_size = ((uint64_t)q->width * q->height * (f.bytes > 4 ? f.bytes : 4) + 4095) & ~4095ull;
+    r->vram_type = f.bytes ? 0 : DBX_VRAM_AS_RGBA;
+    return fd;
+}
+#else
 static int allocate(struct client *k, const struct dbx_gpu_request *q, struct dbx_gpu_reply *r) {
     struct format f;
     if (!q->width || !q->height || q->width > MAX_DIM || q->height > MAX_DIM || !find_format(q->format, &f)) return -1;
@@ -191,17 +403,8 @@ static int allocate(struct client *k, const struct dbx_gpu_request *q, struct db
     VkExportMemoryAllocateInfo ex = {VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &ded, OPAQUE};
     VkMemoryAllocateInfo a = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &ex, req.size, (uint32_t)type};
     VkMemoryGetFdInfoKHR g = {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, .handleType = OPAQUE};
-    if (type < 0 || vkAllocateMemory(g_dev, &a, NULL, &mem) || vkBindImageMemory(g_dev, image, mem, 0) || begin(k))
+    if (type < 0 || vkAllocateMemory(g_dev, &a, NULL, &mem) || vkBindImageMemory(g_dev, image, mem, 0) || clear(k, image, f.bytes))
         goto out;
-    /* A new buffer is black, and shows nothing of whatever used the memory before. */
-    barrier(k->cmd, image, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT);
-    if (f.bytes) {
-        VkClearColorValue zero = {0};
-        VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(k->cmd, image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
-    }
-    barrier(k->cmd, image, 0, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT);
-    if (finish(k)) goto out;
     g.memory = mem;
     if (g_get_fd(g_dev, &g, &fd)) fd = -1;
     r->vram_size = req.size;
@@ -211,6 +414,7 @@ out: /* the memory lives on as long as somebody has the fd */
     if (mem) vkFreeMemory(g_dev, mem, NULL);
     return fd;
 }
+#endif
 
 static void destroy(struct buffer *b) {
     if (b->linear) vkDestroyBuffer(g_dev, b->linear, NULL);
@@ -248,7 +452,7 @@ static int use_shared_memory(struct buffer *b) {
 static int use_staging(struct buffer *b) {
     static int told;
     if (!told++) fprintf(stderr, "droidbox-gpu: shared memory cannot be used directly, copying twice\n");
-    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = b->size,
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = b->converted ? (VkDeviceSize)b->width * b->height * 4 : b->size,
                              .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     if (vkCreateBuffer(g_dev, &bi, NULL, &b->linear)) return -1;
     VkMemoryRequirements req;
@@ -282,6 +486,19 @@ static struct buffer *import(const struct dbx_gpu_request *q, int memfd, int *vr
     void *p = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
     if (p == MAP_FAILED) goto fail;
     b->shared = p;
+#ifdef __ANDROID__
+    AHardwareBuffer *ahb = of_token(*vram_fd);
+    if (!ahb) goto fail;
+    AHardwareBuffer_Desc d;
+    AHardwareBuffer_describe(ahb, &d);
+    uint64_t size;
+    if (d.width == b->width && d.height == b->height) b->image = image_of(ahb, b->width, b->height, stored_as(&f), &b->image_mem, &size);
+    AHardwareBuffer_release(ahb);
+    b->converted = !f.bytes;
+    if (!b->image) goto fail;
+    if ((b->converted || use_shared_memory(b)) && use_staging(b)) goto fail;
+    return b;
+#else
     VkMemoryRequirements req;
     b->image = make_image(b->width, b->height, f.vk, &req);
     if (!b->image || req.size != q->vram_size || q->vram_type >= g_types.memoryTypeCount ||
@@ -295,9 +512,17 @@ static struct buffer *import(const struct dbx_gpu_request *q, int memfd, int *vr
     if (vkBindImageMemory(g_dev, b->image, b->image_mem, 0)) goto fail;
     if (use_shared_memory(b) && use_staging(b)) goto fail;
     return b;
+#endif
 fail:
     destroy(b);
     return NULL;
+}
+
+static void done_with(struct buffer *b) {
+#ifdef __ANDROID__
+    if (put_idle(b)) return;
+#endif
+    destroy(b);
 }
 
 static struct buffer **find(struct client *k, uint32_t id) {
@@ -316,8 +541,18 @@ static int handle(struct client *k, const struct dbx_gpu_request *q, int *fds, s
     }
     if (q->op == DBX_GPU_REGISTER) {
         if (fds[0] < 0 || fds[1] < 0 || k->count >= MAX_BUFFERS) return -1;
-        struct buffer *b = import(q, fds[0], &fds[1]);
-        if (!b) return -1;
+        struct buffer *b = NULL;
+#ifdef __ANDROID__
+        struct stat m, t;
+        if (fstat(fds[0], &m) || fstat(fds[1], &t)) return -1;
+        b = take_idle(q, m.st_ino, t.st_ino);
+#endif
+        if (!b && !(b = import(q, fds[0], &fds[1]))) return -1;
+#ifdef __ANDROID__
+        b->memfd = m.st_ino;
+        b->token = t.st_ino;
+        b->hal = q->format;
+#endif
         do b->id = ++next_id & INT32_MAX; while (!b->id);
         b->next = k->buffers;
         k->buffers = b;
@@ -334,7 +569,7 @@ static int handle(struct client *k, const struct dbx_gpu_request *q, int *fds, s
     if (q->op == DBX_GPU_UNREGISTER) {
         *p = b->next;
         k->count--;
-        destroy(b);
+        done_with(b);
         r->status = DBX_GPU_OK;
     } else if (q->op == DBX_GPU_READ || q->op == DBX_GPU_WRITE) {
         if (!copy(k, b, q->op == DBX_GPU_WRITE)) r->status = DBX_GPU_OK;
@@ -365,6 +600,11 @@ static void *serve(void *arg) {
                 memcpy(fds, CMSG_DATA(h), h->cmsg_len - CMSG_LEN(0));
         int out = -1;
         int good = n == sizeof(q) && q.magic == DBX_GPU_MAGIC;
+#ifdef __ANDROID__
+        AHardwareBuffer *ahb = good && q.op == DBX_GPU_AHB ? of_token(fds[0]) : NULL;
+        if (good && q.op == DBX_GPU_AHB) r.status = ahb ? DBX_GPU_OK : DBX_GPU_FAILED;
+        else
+#endif
         if (good) out = handle(k, &q, fds, &r);
         for (int i = 0; i < 2; i++) if (fds[i] >= 0) close(fds[i]);
         if (!good) break;
@@ -382,13 +622,19 @@ static void *serve(void *arg) {
         }
         n = TEMP_FAILURE_RETRY(sendmsg(k->sock, &m, MSG_NOSIGNAL));
         if (out >= 0) close(out);
+#ifdef __ANDROID__
+        if (ahb) {
+            if (n == sizeof(r) && AHardwareBuffer_sendHandleToUnixSocket(ahb, k->sock)) n = -1;
+            AHardwareBuffer_release(ahb);
+        }
+#endif
         if (n != sizeof(r)) break;
     }
 out:
     while (k->buffers) {
         struct buffer *b = k->buffers;
         k->buffers = b->next;
-        destroy(b);
+        done_with(b);
     }
     if (k->fence) vkDestroyFence(g_dev, k->fence, NULL);
     if (k->pool) vkDestroyCommandPool(g_dev, k->pool, NULL);
@@ -419,8 +665,14 @@ static int start_vulkan(void) {
     VkExtensionProperties ext[512];
     n = 512;
     vkEnumerateDeviceExtensionProperties(g_gpu, NULL, &n, ext);
+#ifdef __ANDROID__
+    const char *use[3] = {VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME};
+    const uint32_t needed = 2;
+#else
     const char *use[2] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME};
-    uint32_t used = 1;
+    const uint32_t needed = 1;
+#endif
+    uint32_t used = needed;
     for (uint32_t i = 0; i < n; i++)
         if (!strcmp(ext[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
             use[used++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
@@ -433,8 +685,13 @@ static int start_vulkan(void) {
                              .pQueueCreateInfos = &q, .enabledExtensionCount = used, .ppEnabledExtensionNames = use};
     if (vkCreateDevice(g_gpu, &di, NULL, &g_dev)) return -1;
     vkGetDeviceQueue(g_dev, 0, 0, &g_queue);
+#ifdef __ANDROID__
+    g_ahb_properties = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)
+        vkGetDeviceProcAddr(g_dev, "vkGetAndroidHardwareBufferPropertiesANDROID");
+#else
     g_get_fd = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(g_dev, "vkGetMemoryFdKHR");
-    if (used > 1) {
+#endif
+    if (used > needed) {
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &hp};
@@ -447,6 +704,49 @@ static int start_vulkan(void) {
     return 0;
 }
 
+#ifdef __ANDROID__
+/* Can guest programs map the memory that this phone's driver gives the renderer? See dbx_fd_of_memory. */
+static int can_share(void) {
+    VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const size_t size = 1 << 20;
+    int type = memory_type(~0u, want), state = -1;
+    VkMemoryAllocateInfo a = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, size, (uint32_t)type};
+    VkDeviceMemory mem;
+    void *p;
+    uint64_t at;
+    if (type < 0 || vkAllocateMemory(g_dev, &a, NULL, &mem) || vkMapMemory(g_dev, mem, 0, VK_WHOLE_SIZE, 0, &p)) return 0;
+    volatile uint32_t *v = p;
+    v[0] = 0x12345678;
+    int fd = dbx_fd_of_memory(p, size, &at);
+    if (fd < 0) return 0;
+    pid_t child = fork();
+    if (!child) {
+        uint64_t delta = at & (sysconf(_SC_PAGESIZE) - 1);
+        char *m = mmap(NULL, size + delta, PROT_READ | PROT_WRITE, MAP_SHARED, fd, at - delta);
+        if (m == MAP_FAILED || *(volatile uint32_t *)(m + delta) != 0x12345678) _exit(1);
+        *(volatile uint32_t *)(m + delta) = 0x9abcdef0;
+        _exit(0);
+    }
+    close(fd);
+    return child > 0 && waitpid(child, &state, 0) == child && !state && v[0] == 0x9abcdef0;
+}
+
+static int check(void) {
+    struct client k = {0};
+    VkCommandPoolCreateInfo pc = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    VkFenceCreateInfo fc = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkCommandBufferAllocateInfo ca = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandBufferCount = 1};
+    if (vkCreateCommandPool(g_dev, &pc, NULL, &k.pool)) return 1;
+    ca.commandPool = k.pool;
+    if (vkAllocateCommandBuffers(g_dev, &ca, &k.cmd) || vkCreateFence(g_dev, &fc, NULL, &k.fence)) return 1;
+    struct dbx_gpu_request q = {.width = 64, .height = 64, .format = 1};
+    struct dbx_gpu_reply r;
+    int image = allocate(&k, &q, &r) >= 0, memory = can_share();
+    fprintf(stderr, "droidbox-gpu: images of hardware buffers: %s, memory for the guest: %s\n", image ? "yes" : "no", memory ? "yes" : "no");
+    return !image || !memory;
+}
+#endif
+
 int main(int argc, char **argv) {
     struct sockaddr_un a = {.sun_family = AF_UNIX};
     if (argc != 2 || snprintf(a.sun_path, sizeof(a.sun_path), "%s/" DBX_GPU_SOCKET, argv[1]) >= (int)sizeof(a.sun_path)) {
@@ -458,6 +758,17 @@ int main(int argc, char **argv) {
         fprintf(stderr, "droidbox-gpu: no usable Vulkan GPU\n");
         return 1;
     }
+#ifdef __ANDROID__
+    pthread_t w;
+    g_watch = epoll_create1(EPOLL_CLOEXEC);
+    if (g_watch < 0 || pthread_create(&w, NULL, watch_tokens, NULL)) return 1;
+    if (!strcmp(argv[1], "--check")) return check();
+    struct rlimit files; /* a few for each buffer */
+    if (!getrlimit(RLIMIT_NOFILE, &files)) {
+        files.rlim_cur = files.rlim_max;
+        setrlimit(RLIMIT_NOFILE, &files);
+    }
+#endif
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     unlink(a.sun_path);
     if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof(a)) || chmod(a.sun_path, 0666) || listen(s, 128)) {

@@ -41,6 +41,8 @@ CC=("$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --target="${DBX_ARCH/
 cp "$A/AndroidManifest.xml" "$O/AndroidManifest.xml"; rename=()
 if [ "$KIND" = noroot ]; then
     cp "$DBX_WORK/rootless/$DBX_ARCH/engine" "$O/root/lib/$ABI/libdroidbox-engine.so"
+    "$DBX_REPO/scripts/build_android_gpu.sh"
+    cp "$W/gpu/venus" "$O/root/lib/$ABI/libdroidbox-venus.so"; cp "$W/gpu/droidbox-gpu" "$O/root/lib/$ABI/libdroidbox-gpu.so"
     # Apps for Android 9 may run programs from their own folder, open shared memory the old way and see the network
     sed -i 's/minSdkVersion="[0-9]*"/minSdkVersion="'$API'"/; s/targetSdkVersion="[0-9]*"/targetSdkVersion="28"/; s/android:label="droidbox"/android:label="droidbox 11"/
         s#^    <uses-permission android:name="android.permission.CAMERA" />#&\n    <uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />#' "$O/AndroidManifest.xml"

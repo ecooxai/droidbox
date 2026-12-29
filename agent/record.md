@@ -115,10 +115,14 @@ Taken from display `:100`, stored in `agent/recimage/`.
 | 11:59 | No-root engine: binder gives work only to threads that serve, as the kernel does | One boot, system stays up, 0 binder faults |
 | 12:04 | No-root engine: folders shown twice are links, start from empty data | Home screen, 65 processes, 1.0 GB (PSS). Only the Bluetooth app crashes |
 | 12:03 | arm64 emulator without directly mapped graphics memory | Reached adb after 11 min, then crashed (its own segmentation fault), as in each try before. App not installed yet |
+| 14:15 | No-root app: Android 11 drawn by the phone's GPU, full resolution | Home screen after 6 s, idle 0% CPU, 74 processes, 893 MB |
+| 14:28 | No-root app: buffers of codecs stay open in the buffer service (75 ms -> 2 ms a frame) | Firefox plays 720p at 30 frames a second |
 
 | Measured idle | CPU (100 = one core) | Memory |
 |---|---|---|
 | Guest in the app, x86_64 emulator | about 10 | about 1.9 GB |
+| No-root app, x86_64 emulator, drawing by the CPU | 2 | 954 MB, 68 processes |
+| No-root app, x86_64 emulator, drawing by the GPU | 0 | 893 MB, 74 processes |
 | Linux arm64, GitHub machine | 0.65 | 1.2 GiB |
 | Linux x64 release package, 8 s after leaving Firefox | 12.7, and the window about 7 averaged since its start | 1.14 GiB |
 
@@ -126,3 +130,20 @@ Taken from display `:100`, stored in `agent/recimage/`.
 ![No-root Android 11 on Linux, started by an ordinary user](recimage/no-root-android11-home.png)
 
 - The arm64 emulator runs in software on this x86 computer: slow, and it once ended during its boot without a message.
+
+| Firefox plays a 720p H.264 video, no-root app | CPU (100 = one core) | Memory |
+|---|---|---|
+| Drawing by the CPU | 270 | 1983 MB |
+| Drawing by the GPU | 134 to 164 | 1395 MB |
+
+A large part of the 134 is the emulator's own GPU driver, which reads its pipe over and over while it waits (90 to 95% of the reads
+are empty). Not measured on a real phone.
+
+Rooted Android 16 app on the emulator, test of 2026-12-29 (Sonnet subagent), 100 = one core: idle about 7 with 2.75 GB; scrolling Settings
+about 120, 2.7% late frames, 99% of frames within 27 ms; Firefox 720p about 165, 30 frames a second; SuperTuxKart about 147, 60 frames a second.
+It found: a guest started over adb froze after Home, restart took two taps (both changed since, not tested again), a changed Downloads
+file stays old in the guest, sound is quiet.
+
+![Firefox plays a video in the no-root app, drawn by the GPU](recimage/noroot-gpu-firefox-video.png)
+![Wikipedia in Firefox, no-root app](recimage/noroot-firefox-wikipedia.png)
+![Home screen, no-root app](recimage/noroot-app-home.png)

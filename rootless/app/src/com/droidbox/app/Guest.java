@@ -33,7 +33,7 @@ final class Guest {
 
     final File files, root, run, script, log;
     private final Context context;
-    private final String engine;
+    private final String engine, renderer, buffers;
     private static boolean serving;
 
     Guest(Context c) {
@@ -49,7 +49,10 @@ final class Guest {
         run = new File(root, "dev/droidbox");
         script = new File(files, "start.sh");
         log = new File(files, "log.txt");
-        engine = c.getApplicationInfo().nativeLibraryDir + "/libdroidbox-engine.so";
+        String programs = c.getApplicationInfo().nativeLibraryDir;
+        engine = programs + "/libdroidbox-engine.so";
+        renderer = programs + "/libdroidbox-venus.so";
+        buffers = programs + "/libdroidbox-gpu.so";
     }
 
     synchronized void serve() {
@@ -225,13 +228,16 @@ final class Guest {
         }
     }
 
+    private static String screen(int width, int height, int dpi, double k) {
+        return "androidboot.redroid_width=" + Math.round(width * k / 2) * 2 + " androidboot.redroid_height=" + Math.round(height * k / 2) * 2
+                + " androidboot.redroid_dpi=" + Math.round(dpi * k);
+    }
+
     void writeScript(int width, int height, int dpi, int fps) throws IOException {
-        // The guest draws on the processor: 720 lines are enough for it
+        // Without a usable GPU the guest draws on the processor: 720 lines are enough for that
         double k = Math.min(1, 720.0 / Math.min(width, height));
-        width = (int) Math.round(width * k / 2) * 2;
-        height = (int) Math.round(height * k / 2) * 2;
-        dpi = (int) Math.round(dpi * k);
-        String kill = "for p in /proc/[0-9]*; do [ \"$(readlink $p/exe 2>/dev/null)\" = " + engine + " ] && kill -9 ${p#/proc/}; done\n";
+        String kill = "for p in /proc/[0-9]*; do case $(readlink $p/exe 2>/dev/null) in " + engine + "|" + renderer + "|" + buffers
+                + ") kill -9 ${p#/proc/} ;; esac; done\n";
         Files.write(new File(files, "stop.sh").toPath(), kill.getBytes());
         Files.write(script.toPath(), ("cd " + root + " || exit 1\n"
                 + "exec 9> dev/droidbox/alive\n"
@@ -240,11 +246,20 @@ final class Guest {
                 + "rm -rf dev/__properties__ dev/socket\n"
                 + "mkdir -p dev/socket\n"
                 + ": > dev/kmsg\n"
+                + "rm -f dev/droidbox/gpu.sock dev/droidbox/venus.sock\n"
+                + "screen='" + screen(width, height, dpi, k) + " androidboot.redroid_gpu_mode=guest'\n"
+                + "if [ ! -e ../no-gpu ] && " + buffers + " --check 9>&-; then\n"
+                + "  " + buffers + " dev/droidbox 9>&- &\n"
+                + "  DROIDBOX_GPU_SOCKET=dev/droidbox/gpu.sock " + renderer + " --venus --no-virgl --socket-path dev/droidbox/venus.sock 9>&- &\n"
+                + "  for i in 1 2 3 4 5 6 7 8 9 10; do\n"
+                + "    [ -S dev/droidbox/gpu.sock -a -S dev/droidbox/venus.sock ] && break\n"
+                + "    sleep 0.1\n"
+                + "  done\n"
+                + "  screen='" + screen(width, height, dpi, 1) + " androidboot.redroid_gpu_mode=host androidboot.droidbox_ahb=1'\n"
+                + "fi\n"
                 + "env -i PATH=/system/bin:/vendor/bin SELINUX_STARTED_AT=1 /system/bin/sh -c 'exec \"$0\" \"$@\"' " /* the path has a =, which env would take */ + engine + " 0 " + root
                 + " /system/bin/init init second_stage androidboot.hardware=redroid"
-                + " androidboot.redroid_width=" + width + " androidboot.redroid_height=" + height
-                + " androidboot.redroid_dpi=" + dpi + " androidboot.droidbox_fps=" + Math.min(fps, 60)
-                + " androidboot.redroid_gpu_mode=guest 9>&-\n"
+                + " androidboot.droidbox_fps=" + Math.min(fps, 60) + " $screen 9>&-\n"
                 + "echo \"init ended: $?\"\n"
                 + kill).getBytes());
     }

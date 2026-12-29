@@ -13,7 +13,13 @@ enum dbx_gpu_op {
     DBX_GPU_UNREGISTER = 3, /* id */
     DBX_GPU_READ = 4,       /* id: GPU image to shared memory */
     DBX_GPU_WRITE = 5,      /* id: shared memory to GPU image */
+    DBX_GPU_AHB = 6,        /* on phones, for the renderer and the window: with a token, answered with its buffer */
 };
+
+/* On an Android phone the "opaque fd" is a token: one end of a socket, whose other end the service watches. It stands
+ * for a hardware buffer, which goes once nobody has the token any more. vram_type then says how the image looks: */
+#define DBX_VRAM_TYPE(t) ((t) & 0xff)
+#define DBX_VRAM_AS_RGBA 0x100 /* the image is RGBA, though the guest's memory holds YV12: writing it converts */
 
 struct dbx_gpu_request {
     uint32_t magic, op, id;
