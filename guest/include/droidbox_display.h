@@ -21,6 +21,19 @@ struct dbx_frame_done {
     uint32_t sequence;
 };
 
+/* On an Android phone the picture is a buffer of the phone's own allocator. The guest sends the frame with the fence of
+ * the GPU's work as SCM_RIGHTS, if there is one; `slot` names one of a few buffers that the host keeps. When `fresh`,
+ * AHardwareBuffer_sendHandleToUnixSocket follows with the buffer for the slot. The answer is struct dbx_frame_done,
+ * once the frame is on the screen and the buffer of the one before it is free. */
+#define DBX_PHONE_MAGIC 0x44425850 /* "DBXP" */
+#define DBX_PHONE_SLOTS 8
+struct dbx_phone_frame {
+    uint32_t magic;
+    uint32_t sequence;
+    uint32_t width, height;
+    uint32_t slot, fresh;
+};
+
 /* On the input socket (SOCK_STREAM), big-endian as Java reads it. The agent sends one int32_t whenever the screen's
  * rotation changes and when it connects: 0 to 3 quarter turns (Surface.ROTATION_*). The host sends: */
 enum dbx_input_type { DBX_TOUCH = 1, DBX_KEY = 2, DBX_SCROLL = 3 };
@@ -29,5 +42,5 @@ struct dbx_input {
     int32_t action; /* MotionEvent or KeyEvent action */
     int32_t code;   /* pointer id, or key code */
     int32_t x, y;   /* pixels of the screen as rotated; for scrolling also where the pointer is; key: x is Linux's key number */
-    int32_t a, b;   /* key: meta state, repeat count; scroll: horizontal, vertical in 1/120 steps */
+    int32_t a, b;   /* touch: a is 1 when more moves of the same moment follow; key: meta state, repeat count; scroll: horizontal, vertical in 1/120 steps */
 };

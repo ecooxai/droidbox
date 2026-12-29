@@ -1,0 +1,274 @@
+/* The app's side of display.sock and input.sock: shows the guest's pictures, without copying them, and sends touches. */
+#define _GNU_SOURCE
+#include <android/hardware_buffer_jni.h>
+#include <android/native_window_jni.h>
+#include <android/surface_control.h>
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include "app.h"
+#include "droidbox_display.h"
+
+static char g_dir[100];
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER; /* everything below */
+static ANativeWindow *g_window;
+static ASurfaceControl *g_layer;
+static int g_width, g_height; /* of the window */
+static int g_display = -1;
+static unsigned g_connection; /* counts them, so that a late answer does not go to the next one */
+static AHardwareBuffer *g_slot[DBX_PHONE_SLOTS];
+static struct dbx_phone_frame g_last;
+
+static pthread_mutex_t g_input_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_input = -1;
+
+int serve(const char *name, int type) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    if (snprintf(a.sun_path, sizeof(a.sun_path), "%s/%s", g_dir, name) >= (int)sizeof(a.sun_path)) return -1;
+    unlink(a.sun_path);
+    int s = socket(AF_UNIX, type | SOCK_CLOEXEC, 0);
+    /* The folder can only be reached by this app and by the guest, whose services have uids of their own. */
+    if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof(a)) || chmod(a.sun_path, 0666) || listen(s, 4)) {
+        LOGE("%s: %s", name, strerror(errno));
+        return -1;
+    }
+    return s;
+}
+
+/* ---- Display ---- */
+
+struct shown {
+    unsigned connection;
+    uint32_t sequence;
+    ASurfaceControl *layer;
+};
+
+static void answer(unsigned connection, uint32_t sequence) {
+    struct dbx_frame_done d = {sequence};
+    pthread_mutex_lock(&g_lock);
+    if (g_display >= 0 && connection == g_connection) send(g_display, &d, sizeof(d), MSG_NOSIGNAL | MSG_DONTWAIT);
+    pthread_mutex_unlock(&g_lock);
+}
+
+/* The frame is on the screen: the one before it is free once its fence says so. */
+static void on_shown(void *context, ASurfaceTransactionStats *stats) {
+    struct shown *w = context;
+    int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, w->layer);
+    if (fence >= 0) {
+        struct pollfd p = {.fd = fence, .events = POLLIN};
+        poll(&p, 1, 200);
+        close(fence);
+    }
+    answer(w->connection, w->sequence);
+    ASurfaceControl_release(w->layer);
+    free(w);
+}
+
+/* Needs the lock; takes the fence. */
+static int show(const struct dbx_phone_frame *f, int fence, int tell) {
+    if (!g_layer || !f->width || !g_slot[f->slot]) return -1;
+    ASurfaceTransaction *t = ASurfaceTransaction_create();
+    ASurfaceTransaction_setBuffer(t, g_layer, g_slot[f->slot], fence);
+    float x = (float)g_width / f->width, y = (float)g_height / f->height, k = x < y ? x : y;
+    int w = f->width * k + .5f, h = f->height * k + .5f;
+    ARect from = {0, 0, f->width, f->height};
+    ARect to = {(g_width - w) / 2, (g_height - h) / 2, (g_width + w) / 2, (g_height + h) / 2};
+    ASurfaceTransaction_setGeometry(t, g_layer, &from, &to, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+    if (tell) {
+        struct shown *c = malloc(sizeof(*c));
+        *c = (struct shown){g_connection, f->sequence, g_layer};
+        ASurfaceControl_acquire(g_layer);
+        ASurfaceTransaction_setOnComplete(t, c, on_shown);
+    }
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+    return 0;
+}
+
+static void picture(int s) {
+    for (;;) {
+        struct dbx_phone_frame f;
+        struct iovec io = {&f, sizeof(f)};
+        union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } u;
+        struct msghdr m = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof(u.buf)};
+        ssize_t n = TEMP_FAILURE_RETRY(recvmsg(s, &m, MSG_CMSG_CLOEXEC));
+        int fence = -1;
+        struct cmsghdr *h = n > 0 ? CMSG_FIRSTHDR(&m) : NULL;
+        if (h && h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS) memcpy(&fence, CMSG_DATA(h), sizeof(int));
+        AHardwareBuffer *b = NULL;
+        int fine = n == (ssize_t)sizeof(f) && f.magic == DBX_PHONE_MAGIC && f.slot < DBX_PHONE_SLOTS && f.width &&
+                   f.height && f.width <= 16384 && f.height <= 16384;
+        if (fine && f.fresh && AHardwareBuffer_recvHandleFromUnixSocket(s, &b)) {
+            LOGE("the guest's picture is not usable here");
+            fine = 0;
+        }
+        if (!fine) {
+            if (fence >= 0) close(fence);
+            return;
+        }
+        pthread_mutex_lock(&g_lock);
+        if (b) {
+            if (g_slot[f.slot]) AHardwareBuffer_release(g_slot[f.slot]);
+            g_slot[f.slot] = b;
+        }
+        g_last = f;
+        int hidden = show(&f, fence, 1);
+        unsigned connection = g_connection;
+        pthread_mutex_unlock(&g_lock);
+        if (hidden) { /* Android goes on, but not faster than on a screen */
+            if (fence >= 0) close(fence);
+            usleep(16000);
+            answer(connection, f.sequence);
+        }
+    }
+}
+
+static void *display_thread(void *arg) {
+    int l = (int)(intptr_t)arg;
+    for (;;) {
+        int s = accept4(l, NULL, NULL, SOCK_CLOEXEC);
+        if (s < 0) { usleep(100000); continue; }
+        pthread_mutex_lock(&g_lock);
+        g_display = s;
+        g_connection++;
+        pthread_mutex_unlock(&g_lock);
+        LOGI("the guest's screen is here");
+        picture(s);
+        LOGI("the guest's screen is gone");
+        pthread_mutex_lock(&g_lock);
+        g_display = -1;
+        g_last.width = 0;
+        for (int i = 0; i < DBX_PHONE_SLOTS; i++) {
+            if (g_slot[i]) AHardwareBuffer_release(g_slot[i]);
+            g_slot[i] = NULL;
+        }
+        pthread_mutex_unlock(&g_lock);
+        close(s);
+    }
+    return NULL;
+}
+
+static void set_surface(ANativeWindow *w, int width, int height) {
+    pthread_mutex_lock(&g_lock);
+    if (g_layer) ASurfaceControl_release(g_layer);
+    if (g_window) ANativeWindow_release(g_window);
+    g_layer = NULL;
+    g_window = w;
+    g_width = width;
+    g_height = height;
+    if (w && (g_layer = ASurfaceControl_createFromWindow(w, "droidbox"))) {
+        ASurfaceTransaction *t = ASurfaceTransaction_create();
+        ASurfaceTransaction_setVisibility(t, g_layer, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+        ASurfaceTransaction_setBufferTransparency(t, g_layer, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+        ASurfaceTransaction_apply(t);
+        ASurfaceTransaction_delete(t);
+        show(&g_last, -1, 0);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+/* ---- Input ---- */
+
+static void send_input(struct dbx_input e) {
+    int32_t *v = (int32_t *)&e;
+    for (size_t i = 0; i < sizeof(e) / 4; i++) v[i] = htonl(v[i]);
+    pthread_mutex_lock(&g_input_lock);
+    if (g_input >= 0 && send(g_input, &e, sizeof(e), MSG_NOSIGNAL | MSG_DONTWAIT) != (ssize_t)sizeof(e))
+        shutdown(g_input, SHUT_RDWR); /* half an event would confuse what follows; the guest connects again */
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+static void *input_thread(void *arg) {
+    int l = (int)(intptr_t)arg;
+    for (;;) {
+        int s = accept4(l, NULL, NULL, SOCK_CLOEXEC);
+        if (s < 0) { usleep(100000); continue; }
+        pthread_mutex_lock(&g_input_lock);
+        g_input = s;
+        pthread_mutex_unlock(&g_input_lock);
+        char ignored[64]; /* how the guest's screen is turned: the picture is shown as it is */
+        while (TEMP_FAILURE_RETRY(read(s, ignored, sizeof(ignored))) > 0) {}
+        pthread_mutex_lock(&g_input_lock);
+        g_input = -1;
+        pthread_mutex_unlock(&g_input_lock);
+        close(s);
+    }
+    return NULL;
+}
+
+/* ---- Calls from Java ---- */
+
+static void *audio_thread(void *arg) { audio_main(2, (char *[]){"audio", arg, NULL}); return NULL; }
+static void *camera_thread(void *arg) { camera_main(2, (char *[]){"camera", arg, NULL}); return NULL; }
+
+static void start(void *(*f)(void *), void *arg) {
+    pthread_t t;
+    if (!pthread_create(&t, NULL, f, arg)) pthread_detach(t);
+}
+
+#define JAVA(type, name) JNIEXPORT type JNICALL Java_com_droidbox_app_Native_##name
+
+JAVA(void, start)(JNIEnv *env, jclass c, jstring dir) {
+    (void)c;
+    const char *d = (*env)->GetStringUTFChars(env, dir, NULL);
+    strlcpy(g_dir, d, sizeof(g_dir));
+    (*env)->ReleaseStringUTFChars(env, dir, d);
+    signal(SIGPIPE, SIG_IGN);
+    int s = serve(DBX_DISPLAY_SOCKET, SOCK_SEQPACKET);
+    if (s >= 0) start(display_thread, (void *)(intptr_t)s);
+    s = serve(DBX_INPUT_SOCKET, SOCK_STREAM);
+    if (s >= 0) start(input_thread, (void *)(intptr_t)s);
+    start(audio_thread, g_dir);
+    start(camera_thread, g_dir);
+}
+
+JAVA(void, surface)(JNIEnv *env, jclass c, jobject surface, jint width, jint height) {
+    (void)c;
+    set_surface(surface ? ANativeWindow_fromSurface(env, surface) : NULL, width, height);
+}
+
+/* A place in the window becomes one on the guest's screen. */
+JAVA(void, touch)(JNIEnv *env, jclass c, jint action, jint id, jfloat x, jfloat y, jboolean more) {
+    (void)env; (void)c;
+    pthread_mutex_lock(&g_lock);
+    int w = g_last.width, h = g_last.height;
+    float kx = w ? (float)g_width / w : 1, ky = h ? (float)g_height / h : 1, k = kx < ky ? kx : ky;
+    x = (x - (g_width - w * k) / 2) / k;
+    y = (y - (g_height - h * k) / 2) / k;
+    pthread_mutex_unlock(&g_lock);
+    if (!w) return;
+    x = x < 0 ? 0 : x > w - 1 ? w - 1 : x;
+    y = y < 0 ? 0 : y > h - 1 ? h - 1 : y;
+    send_input((struct dbx_input){.type = DBX_TOUCH, .action = action, .code = id, .x = x, .y = y, .a = more});
+}
+
+JAVA(void, key)(JNIEnv *env, jclass c, jint action, jint code, jint scan, jint meta, jint repeat) {
+    (void)env; (void)c;
+    send_input((struct dbx_input){.type = DBX_KEY, .action = action, .code = code, .x = scan, .a = meta, .b = repeat});
+}
+
+/* 0: nothing, 1: the guest runs, 2: and its picture is here */
+JAVA(jint, state)(JNIEnv *env, jclass c) {
+    (void)env; (void)c;
+    pthread_mutex_lock(&g_lock);
+    int here = g_display >= 0 && g_last.width;
+    pthread_mutex_unlock(&g_lock);
+    if (here) return 2;
+    char p[128];
+    snprintf(p, sizeof(p), "%s/alive", g_dir);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    int runs = flock(fd, LOCK_SH | LOCK_NB) && errno == EWOULDBLOCK;
+    close(fd);
+    return runs;
+}

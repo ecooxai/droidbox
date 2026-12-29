@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -174,6 +175,7 @@ static void network_up(pid_t guest) {
 }
 
 /* adb of the guest, on the host's own 127.0.0.1 */
+static int g_adb_port;
 struct pair { int a, b; };
 static void *relay(void *arg) {
     struct pair p = *(struct pair *)arg;
@@ -192,11 +194,33 @@ static void *relay(void *arg) {
     close(p.b);
     return NULL;
 }
+/* Whoever reaches the guest's adb is root there. Only the phone's own adb (shell) and root may, not its apps. */
+static int allowed(int fd) {
+    struct sockaddr_in peer;
+    socklen_t n = sizeof(peer);
+    if (getpeername(fd, (struct sockaddr *)&peer, &n) || peer.sin_family != AF_INET) return 0;
+    static const char *const tables[] = {"/proc/net/tcp", "/proc/net/tcp6"};
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(tables[i], "re");
+        char line[512];
+        while (f && fgets(line, sizeof(line), f)) {
+            unsigned port, to, uid;
+            if (sscanf(line, " %*d: %*[0-9A-Fa-f]:%x %*[0-9A-Fa-f]:%x %*x %*x:%*x %*x:%*x %*x %u", &port, &to, &uid) == 3 &&
+                port == ntohs(peer.sin_port) && to == (unsigned)g_adb_port) {
+                fclose(f);
+                return uid == 0 || uid == 2000;
+            }
+        }
+        if (f) fclose(f);
+    }
+    return 0;
+}
 static void *adb_thread(void *arg) {
     int s = (int)(intptr_t)arg;
     for (;;) {
         int a = accept4(s, NULL, NULL, SOCK_CLOEXEC);
         if (a < 0) { usleep(100000); continue; }
+        if (!allowed(a)) { close(a); continue; }
         struct sockaddr_in g = {.sin_family = AF_INET, .sin_port = htons(GUEST_ADB)};
         inet_pton(AF_INET, NET ".2", &g.sin_addr);
         int b = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -209,6 +233,7 @@ static void *adb_thread(void *arg) {
     return NULL;
 }
 static void adb_listen(int port) {
+    g_adb_port = port;
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -310,23 +335,28 @@ static const char *mount_image(const char *image) {
     static char dir[] = "/mnt/droidbox-root", dev[64];
     int img = open(image, O_RDONLY | O_CLOEXEC), ctl = open("/dev/loop-control", O_RDWR | O_CLOEXEC), loop = -1;
     if (img < 0) die(image);
-    /* SELinux lets the kernel read images only from files marked like those of Android's own modules. */
 #define LABEL "u:object_r:apex_data_file:s0"
-    fsetxattr(img, "security.selinux", LABEL, sizeof(LABEL), 0);
     for (int i = 0; i < 20 && loop < 0; i++) { /* somebody else may take the free one first */
         int n = ioctl(ctl, LOOP_CTL_GET_FREE);
         if (n < 0) die("loop device");
         snprintf(dev, sizeof(dev), "/dev/block/loop%d", n);
         for (int k = 0; k < 100 && (loop = open(dev, O_RDONLY | O_CLOEXEC)) < 0; k++) usleep(10000);
         if (loop < 0) die(dev);
-        if (ioctl(loop, LOOP_SET_FD, img)) {
+        struct loop_config c = {.fd = img, .block_size = 4096,
+                                .info = {.lo_flags = LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR | LO_FLAGS_DIRECT_IO}};
+        if (ioctl(loop, LOOP_CONFIGURE, &c)) {
             close(loop);
             loop = -1;
         }
     }
-    struct loop_info64 info = {.lo_flags = LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR};
-    if (loop < 0 || ioctl(loop, LOOP_SET_STATUS64, &info)) die("loop device");
-    ioctl(loop, LOOP_SET_DIRECT_IO, 1ul); /* not cached twice */
+    struct loop_info64 info;
+    if (loop < 0 || ioctl(loop, LOOP_GET_STATUS64, &info)) die("loop device");
+    /* Direct reads are not cached twice, and SELinux does not look at them. For others the file has to be marked like
+     * those of Android's own modules, and then neither the app nor clearing its data can delete it. */
+    if (!(info.lo_flags & LO_FLAGS_DIRECT_IO) && ioctl(loop, LOOP_SET_DIRECT_IO, 1ul)) {
+        fprintf(stderr, "droidbox-enter: %s cannot be read directly: %s\n", image, strerror(errno));
+        fsetxattr(img, "security.selinux", LABEL, sizeof(LABEL), 0);
+    }
     mount_or_die("tmpfs", "/mnt", "tmpfs", 0, NULL); /* only seen here; the phone's /mnt is as before */
     mkdir(dir, 0755);
     mount_or_die(dev, dir, "erofs", MS_RDONLY | MS_NOATIME, "fscontext=u:object_r:labeledfs:s0,context=" LABEL); /* the guest's modules too */
@@ -401,8 +431,9 @@ static int copy_allocator(const char *to) {
     return found;
 }
 
-static void device_nodes(const char *dir) { /* the graphics driver's, with the phone's numbers and rights */
-    static const char *names[] = {"kgsl-3d0", "mali", "pvr", "dri", "dma_heap", "ion", "goldfish_", "genlock", "xclipse", "sw_sync"};
+static void device_nodes(const char *dir) { /* the graphics driver's, with the phone's numbers, rights and labels */
+    static const char *names[] = {"kgsl-3d0", "mali", "pvr", "dri", "dma_heap", "ion", "goldfish_", "genlock", "xclipse", "sw_sync",
+                                  "ashmem" /* shared memory of the libraries that come with it */};
     char p[512], q[512];
     snprintf(p, sizeof(p), "/dev/%s", dir);
     DIR *d = opendir(p);
@@ -418,6 +449,10 @@ static void device_nodes(const char *dir) { /* the graphics driver's, with the p
             device_nodes(e->d_name);
         } else if (S_ISCHR(st.st_mode)) {
             if (mknod(q, st.st_mode, st.st_rdev) || chown(q, st.st_uid, st.st_gid)) die(q);
+            /* A buffer of the driver may hold the open device, and the app may take that only with the phone's label. */
+            char label[256];
+            ssize_t n = getxattr(p, "security.selinux", label, sizeof(label));
+            if (n > 0) setxattr(q, "security.selinux", label, n, 0);
         }
     }
     if (d) closedir(d);
@@ -530,7 +565,15 @@ static void drop_capabilities(void) {
 }
 
 static volatile sig_atomic_t g_stop;
-static void on_signal(int s) { (void)s; g_stop = 1; }
+static void on_signal(int s) { if (s != SIGCHLD) g_stop = 1; }
+
+/* The app asks for the end with a file `stop`. It is also the end when the app or its data is removed. */
+static int unwanted(const char *run_dir, int image) {
+    struct stat s;
+    char p[512];
+    snprintf(p, sizeof(p), "%s/stop", run_dir);
+    return !access(p, F_OK) || access(run_dir, F_OK) || (!fstat(image, &s) && !s.st_nlink);
+}
 
 int main(int argc, char **argv) {
     if (argc < 4) {
@@ -542,6 +585,17 @@ int main(int argc, char **argv) {
     for (long fd = sysconf(_SC_OPEN_MAX); --fd > 2;) close((int)fd);
     signal(SIGPIPE, SIG_IGN);
     const char *port = getenv("DROIDBOX_ADB_PORT");
+    /* Locked as long as the guest runs: the app looks at this. */
+    char alive[512];
+    snprintf(alive, sizeof(alive), "%s/alive", argv[3]);
+    int lock = open(alive, O_RDWR | O_CREAT | O_CLOEXEC, 0666), image = open(argv[1], O_RDONLY | O_CLOEXEC);
+    if (lock < 0) die(alive);
+    if (image < 0) die(argv[1]);
+    fchmod(lock, 0666);
+    if (flock(lock, LOCK_EX | LOCK_NB)) {
+        fprintf(stderr, "droidbox-enter: Android is running already\n");
+        return 3;
+    }
     end_guest(); /* what an earlier start may have left */
     network_down();
 
@@ -595,9 +649,12 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
+    sigaction(SIGCHLD, &sa, NULL); /* ends the sleep below */
     if (write(go[1], &c, 1) != 1) die("start");
     int status = 0;
-    while (!g_stop && waitpid(guest, &status, 0) != guest) {}
+    while (!g_stop && waitpid(guest, &status, WNOHANG) != guest)
+        if (unwanted(argv[3], image)) g_stop = 1;
+        else sleep(1);
     if (!g_stop)
         fprintf(stderr, "droidbox-enter: Android ended (%s %d)\n", WIFSIGNALED(status) ? "signal" : "status",
                 WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));

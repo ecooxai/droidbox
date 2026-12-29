@@ -1,14 +1,19 @@
 /* droidbox-camera: Android's camera provider (AIDL, internal/0), with pictures from droidbox-camera on the host.
  *
- * The host writes straight into the memory of Android's buffers; nothing is copied here. */
+ * The host writes straight into the memory of Android's buffers; nothing is copied here. Only on an Android phone the
+ * buffers are of a kind that others cannot write to, so there the picture is copied into them once. */
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/memfd.h>
 #include <hardware/gralloc.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/system_properties.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -17,6 +22,7 @@
 
 #include "camera.h"
 #include "droidbox_buffer.h"
+#include "droidbox_phone.h"
 #include "parcel.h"
 
 #define SLOTS (DBX_CAMERA_MAX + 1)
@@ -41,6 +47,7 @@ struct buffer {
     int refs, stream;
     int64_t id;
     native_handle_t *handle;
+    AHardwareBuffer *phone; /* the same, on an Android phone */
 };
 
 struct output {
@@ -57,7 +64,7 @@ struct request {
 };
 
 struct stream {
-    int id, type, width, height, format, dataspace, rotation;
+    int id, type, width, height, format, dataspace, rotation, bytes;
 };
 
 struct session {
@@ -76,6 +83,7 @@ struct session {
     struct buffer *buffers;
     int queued, busy, flushing, stop, closed;
     int fd, lost;
+    struct { int fd; uint32_t size; uint8_t *at; } picture[MAX_STREAMS]; /* only for a phone's buffers */
 };
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER; /* the slots and the callback */
@@ -183,6 +191,7 @@ static void send_result(struct session *s, const struct request *r, const camera
 
 static void buffer_put(struct buffer *b) { /* with the session's lock held */
     if (!b || --b->refs) return;
+    if (b->phone) g_ahb.release(b->phone);
     g_gralloc->unregisterBuffer(g_gralloc, b->handle);
     native_handle_t *h = b->handle;
     for (int i = 0; i < h->numFds; i++) close(h->data[i]);
@@ -219,6 +228,77 @@ static void yuv_kind(const struct stream *s, struct dbx_camera_target *t) {
     t->bt709 = standard == 1;
 }
 
+#define ROUND_UP(v, a) (((v) + (a) - 1) & ~((a) - 1))
+
+/* Memory that the host writes a picture for a phone's buffer into */
+static int phone_target(struct session *s, int i, struct buffer *b, const struct stream *st, struct dbx_camera_target *t, int *fd) {
+    int blob = st->format == FORMAT_BLOB, format = st->format == FORMAT_PRIVATE ? FORMAT_YUV : st->format;
+    if (blob && st->bytes <= JPEG_FOOTER) return -1;
+    if (!b->phone)
+        b->phone = blob ? ahb_wrap(b->handle, st->bytes, 1, format, AHB_CPU_WRITE)
+                        : ahb_wrap(b->handle, st->width, st->height, format, AHB_CPU_WRITE | AHB_GPU_TEXTURE);
+    if (!b->phone) return -1;
+    if (blob) {
+        t->size = st->bytes - JPEG_FOOTER;
+    } else {
+        t->stride = ROUND_UP(t->width, 32u);
+        t->size = t->stride * t->height + 2 * ROUND_UP(t->stride / 2, 16u) * ((t->height + 1) / 2);
+    }
+    if (s->picture[i].size < t->size) {
+        if (s->picture[i].at) munmap(s->picture[i].at, s->picture[i].size);
+        if (s->picture[i].at) close(s->picture[i].fd);
+        s->picture[i].at = NULL;
+        s->picture[i].size = 0;
+        int m = syscall(SYS_memfd_create, "camera", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (m < 0 || ftruncate(m, t->size) || fcntl(m, F_ADD_SEALS, F_SEAL_SHRINK)) { if (m >= 0) close(m); return -1; }
+        void *at = mmap(NULL, t->size, PROT_READ, MAP_SHARED, m, 0);
+        if (at == MAP_FAILED) { close(m); return -1; }
+        s->picture[i].fd = m;
+        s->picture[i].size = t->size;
+        s->picture[i].at = at;
+    }
+    *fd = s->picture[i].fd;
+    return 0;
+}
+
+static int phone_copy(const uint8_t *from, AHardwareBuffer *to, const struct dbx_camera_target *t, uint32_t jpeg_bytes) {
+    if (t->format == DBX_CAMERA_JPEG) {
+        uint8_t *at;
+        if (jpeg_bytes > t->size || g_ahb.lock(to, AHB_CPU_WRITE, -1, NULL, (void **)&at)) return -1;
+        memcpy(at, from, jpeg_bytes);
+        memcpy(at + t->size, (int32_t[]){0x00FF, jpeg_bytes}, JPEG_FOOTER);
+        return g_ahb.unlock(to, NULL);
+    }
+    struct ahb_planes p;
+    if (g_ahb.lock_planes(to, AHB_CPU_WRITE, -1, NULL, &p)) return -1;
+    uint32_t cw = (t->width + 1) / 2, ch = (t->height + 1) / 2, cs = ROUND_UP(t->stride / 2, 16u);
+    int r = -1;
+    if (p.count == 3) {
+        const uint8_t *v = from + (size_t)t->stride * t->height, *u = v + (size_t)cs * ch;
+        for (uint32_t y = 0; y < t->height; y++)
+            memcpy((uint8_t *)p.plane[0].data + (size_t)y * p.plane[0].row_stride, from + (size_t)y * t->stride, t->width);
+        for (int i = 1; i < 3; i++)
+            for (uint32_t y = 0, step = p.plane[i].pixel_stride; y < ch; y++) {
+                uint8_t *restrict out = (uint8_t *)p.plane[i].data + (size_t)y * p.plane[i].row_stride;
+                const uint8_t *restrict in = (i == 1 ? u : v) + (size_t)y * cs;
+                if (step == 1) memcpy(out, in, cw);
+                else if (step == 2) for (uint32_t x = 0; x < cw; x++) out[2 * x] = in[x];
+                else for (uint32_t x = 0; x < cw; x++) out[step * x] = in[x];
+            }
+        r = 0;
+    }
+    return g_ahb.unlock(to, NULL) ? -1 : r;
+}
+
+static void jpeg_settings(const camera_metadata_t *m, struct dbx_camera_target *t) {
+    t->format = DBX_CAMERA_JPEG;
+    t->quality = clamp(setting(m, ANDROID_JPEG_QUALITY, 0, 92), 1, 100);
+    t->rotation = setting(m, ANDROID_JPEG_ORIENTATION, 0, 0);
+    t->thumb_width = clamp(setting(m, ANDROID_JPEG_THUMBNAIL_SIZE, 0, 0), 0, 512);
+    t->thumb_height = clamp(setting(m, ANDROID_JPEG_THUMBNAIL_SIZE, 1, 0), 0, 512);
+    t->thumb_quality = clamp(setting(m, ANDROID_JPEG_THUMBNAIL_QUALITY, 0, 85), 1, 100);
+}
+
 static int host_picture(struct session *s, const struct request *r, struct dbx_camera_frame_done *done) {
     const camera_metadata_t *m = r->settings;
     struct dbx_camera_frame f = {.magic = DBX_CAMERA_MAGIC, .count = r->outputs};
@@ -235,7 +315,7 @@ static int host_picture(struct session *s, const struct request *r, struct dbx_c
         const struct stream *st = NULL;
         for (int i = 0; i < s->streams; i++)
             if (s->stream[i].id == o->stream) st = &s->stream[i];
-        if (!b || !st) goto out;
+        if (!o->buffer || !st) goto out;
         if (o->fence >= 0) {
             struct pollfd p = {.fd = o->fence, .events = POLLIN};
             if (poll(&p, 1, 1000) != 1) goto out;
@@ -243,15 +323,19 @@ static int host_picture(struct session *s, const struct request *r, struct dbx_c
         struct dbx_camera_target *t = &f.target[locked];
         t->width = st->width;
         t->height = st->height;
+        if (!b) {
+            if (st->format == FORMAT_BLOB) jpeg_settings(m, t);
+            else t->format = DBX_CAMERA_YV12, yuv_kind(st, t);
+            if (phone_target(s, locked, o->buffer, st, t, &fds[locked])) {
+                ALOGE("a buffer of stream %d is not usable", st->id);
+                goto out;
+            }
+            continue;
+        }
         if (b->real_format == FORMAT_BLOB) {
             if (b->width <= JPEG_FOOTER || b->width > b->size) goto out;
-            t->format = DBX_CAMERA_JPEG;
+            jpeg_settings(m, t);
             t->size = b->width - JPEG_FOOTER;
-            t->quality = clamp(setting(m, ANDROID_JPEG_QUALITY, 0, 92), 1, 100);
-            t->rotation = setting(m, ANDROID_JPEG_ORIENTATION, 0, 0);
-            t->thumb_width = clamp(setting(m, ANDROID_JPEG_THUMBNAIL_SIZE, 0, 0), 0, 512);
-            t->thumb_height = clamp(setting(m, ANDROID_JPEG_THUMBNAIL_SIZE, 1, 0), 0, 512);
-            t->thumb_quality = clamp(setting(m, ANDROID_JPEG_THUMBNAIL_QUALITY, 0, 85), 1, 100);
         } else if (b->real_format == FORMAT_YV12) {
             t->format = DBX_CAMERA_YV12;
             t->width = b->width;
@@ -286,6 +370,10 @@ static int host_picture(struct session *s, const struct request *r, struct dbx_c
     for (int i = 0; i < locked && !result; i++) {
         const struct dbx_buffer *b = dbx_buffer_get(r->output[i].buffer->handle);
         void *at;
+        if (!b) {
+            result = phone_copy(s->picture[i].at, r->output[i].buffer->phone, &f.target[i], done->bytes[i]);
+            continue;
+        }
         if (f.target[i].format != DBX_CAMERA_JPEG) continue;
         if (g_gralloc->lock(g_gralloc, r->output[i].buffer->handle, GRALLOC_USAGE_SW_WRITE_OFTEN, 0, 0, b->width, b->height, &at)) continue;
         /* Where readers of a JPEG buffer look for its length */
@@ -293,7 +381,7 @@ static int host_picture(struct session *s, const struct request *r, struct dbx_c
     }
 out:
     while (locked--)
-        if (g_gralloc->unlock(g_gralloc, r->output[locked].buffer->handle)) result = -1;
+        if (!r->output[locked].buffer->phone && g_gralloc->unlock(g_gralloc, r->output[locked].buffer->handle)) result = -1;
     return result;
 }
 
@@ -367,11 +455,26 @@ static void session_close(struct session *s) {
     s->fd = -1;
     pthread_mutex_lock(&s->lock);
     while (s->buffers) forget(s, s->buffers->stream, -1);
+    for (int i = 0; i < MAX_STREAMS; i++)
+        if (s->picture[i].at) {
+            munmap(s->picture[i].at, s->picture[i].size);
+            close(s->picture[i].fd);
+            s->picture[i].at = NULL;
+            s->picture[i].size = 0;
+        }
     pthread_mutex_unlock(&s->lock);
     free_camera_metadata(s->last);
     s->last = NULL;
     AIBinder_decStrong(s->callback);
     ALOGI("camera %u closed", s->info.id);
+}
+
+/* For a string that is always empty here: the physical camera */
+static bool no_string(void *unused, int32_t length, char **out) {
+    static char nothing[256]; /* never read */
+    (void)unused;
+    *out = length > 0 ? nothing : NULL;
+    return length <= (int32_t)sizeof(nothing);
 }
 
 static int read_streams(const AParcel *p, struct stream *out, int *count) {
@@ -384,7 +487,8 @@ static int read_streams(const AParcel *p, struct stream *out, int *count) {
         int32_t e = get_begin(p);
         if (e <= 0 || AParcel_readInt32(p, &t.id) || AParcel_readInt32(p, &t.type) || AParcel_readInt32(p, &t.width) ||
             AParcel_readInt32(p, &t.height) || AParcel_readInt32(p, &t.format) || AParcel_readInt64(p, &usage) ||
-            AParcel_readInt32(p, &t.dataspace) || AParcel_readInt32(p, &t.rotation) || get_end(p, e))
+            AParcel_readInt32(p, &t.dataspace) || AParcel_readInt32(p, &t.rotation) ||
+            AParcel_readString(p, NULL, no_string) || AParcel_readInt32(p, &t.bytes) || get_end(p, e))
             return -1;
         if (i < MAX_STREAMS) out[i] = t;
     }
@@ -794,10 +898,11 @@ static void set_cameras(const struct dbx_camera_list *l) {
     struct slot new[SLOTS], old[SLOTS];
     memset(new, 0, sizeof(new));
     int n = l->count > DBX_CAMERA_MAX ? 0 : l->count;
-    /* Many apps expect a camera on each side. A computer's first one looks at the user. */
+    /* Many apps expect a camera on each side. A computer's first one looks at the user;
+     * a phone says which one does. */
     for (int i = 0; i < (n == 1 ? 2 : n); i++) {
-        new[i].info = l->camera[n == 1 ? 0 : i < 2 ? 1 - i : i];
-        new[i].front = i == 1;
+        new[i].info = l->camera[n == 1 ? 0 : i < 2 && !l->camera[0].facing ? 1 - i : i];
+        new[i].front = n > 1 && new[i].info.facing ? new[i].info.facing == DBX_CAMERA_FRONT : i == 1;
         new[i].present = new[i].info.modes && new[i].info.modes <= DBX_CAMERA_MODES;
         for (uint32_t k = 0; k < new[i].info.modes && new[i].present; k++) {
             const struct dbx_camera_mode *m = &new[i].info.mode[k];

@@ -26,10 +26,13 @@ struct dbx_camera_mode {
     uint32_t width, height, fps;
 };
 
+enum { DBX_CAMERA_ANY, DBX_CAMERA_BACK, DBX_CAMERA_FRONT };
+
 struct dbx_camera_list {
     uint32_t count;
     struct dbx_camera_info {
         uint32_t id, modes;
+        uint32_t orientation, facing; /* how a phone's camera is built in; 0 for others */
         struct dbx_camera_mode mode[DBX_CAMERA_MODES]; /* largest first */
     } camera[DBX_CAMERA_MAX];
 };

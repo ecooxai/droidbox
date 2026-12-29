@@ -1,0 +1,178 @@
+package com.droidbox.app;
+
+import android.Manifest;
+import android.app.Activity;
+import android.graphics.Color;
+import android.graphics.Rect;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+import android.window.OnBackInvokedDispatcher;
+import java.io.IOException;
+import java.nio.file.Files;
+
+/** The guest's screen. */
+public final class MainActivity extends Activity implements SurfaceHolder.Callback, View.OnTouchListener {
+    private static final int SLEEP = 223, WAKE = 224;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private Guest guest;
+    private TextView text;
+    private volatile boolean working; // the thread that installs and starts
+    private volatile String message;  // from it
+    private boolean wasRunning;
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        guest = new Guest(this);
+        guest.serve();
+        SurfaceView screen = new SurfaceView(this);
+        screen.getHolder().addCallback(this);
+        screen.setOnTouchListener(this);
+        text = new TextView(this);
+        text.setTextColor(Color.WHITE);
+        text.setBackgroundColor(Color.BLACK);
+        text.setTextSize(16);
+        text.setGravity(Gravity.CENTER);
+        text.setPadding(48, 48, 48, 48);
+        text.setTextIsSelectable(true);
+        FrameLayout all = new FrameLayout(this);
+        all.addView(screen);
+        all.addView(text);
+        setContentView(all);
+        WindowManager.LayoutParams p = getWindow().getAttributes();
+        p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        getWindow().setAttributes(p);
+        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, () -> {
+            if (Native.state() == Native.SHOWN) press(KeyEvent.KEYCODE_BACK);
+            else finish();
+        });
+        requestPermissions(new String[] {Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO,
+                Manifest.permission.POST_NOTIFICATIONS}, 1);
+        begin();
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
+        GuestService.run(this); // now with what the user allowed
+    }
+
+    @Override public void onWindowFocusChanged(boolean has) {
+        super.onWindowFocusChanged(has);
+        if (!has) return;
+        WindowInsetsController c = getWindow().getInsetsController();
+        c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        c.hide(WindowInsets.Type.systemBars());
+    }
+
+    private void begin() {
+        if (working) return;
+        working = true;
+        message = "Android is starting…";
+        Rect size = getWindowManager().getMaximumWindowMetrics().getBounds();
+        int dpi = getResources().getConfiguration().densityDpi, fps = Math.round(getDisplay().getRefreshRate());
+        new Thread(() -> {
+            try {
+                guest.install(percent -> message = "Android is being unpacked: " + percent + " %");
+                guest.writeScript(size.width(), size.height(), dpi, fps);
+                message = "Android is starting…\n\nIf you are asked, allow root for droidbox.";
+                if (Native.state() == 0 && !guest.start())
+                    message = "droidbox needs root to run Android, and this phone did not give it.\n\n"
+                            + "On a phone that is rooted, allow droidbox in the root manager and open it again.\n\n"
+                            + "With a computer, on an emulator or a phone with a debuggable system:\n\n"
+                            + "adb root\nadb shell sh " + guest.script;
+            } catch (IOException e) {
+                message = "Android could not be unpacked:\n" + e.getMessage();
+            }
+            working = false;
+        }).start();
+    }
+
+    private final Runnable look = new Runnable() {
+        @Override public void run() {
+            int state = Native.state();
+            if (state == Native.SHOWN) {
+                text.setVisibility(View.GONE);
+            } else {
+                text.setVisibility(View.VISIBLE);
+                if (wasRunning && state == 0) message = "Android has ended.\n" + log() + "\n\nTouch to start it again.";
+                else if (state == Native.RUNS) message = "Android is starting…";
+                if (!message.contentEquals(text.getText())) text.setText(message);
+            }
+            if (state != 0) wasRunning = true;
+            handler.postDelayed(this, state == Native.SHOWN ? 1000 : 300);
+        }
+    };
+
+    private String log() {
+        try {
+            String s = new String(Files.readAllBytes(guest.log.toPath())).trim();
+            return s.substring(Math.max(0, s.length() - 500));
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        handler.post(look);
+        text.setOnClickListener(v -> {
+            if (!wasRunning || Native.state() != 0) return;
+            wasRunning = false;
+            GuestService.run(this);
+            begin();
+        });
+        press(WAKE);
+    }
+
+    @Override protected void onStop() {
+        super.onStop();
+        handler.removeCallbacks(look);
+        press(SLEEP); // nothing is drawn for a screen that nobody sees; sound goes on
+    }
+
+    private static void press(int code) {
+        Native.key(KeyEvent.ACTION_DOWN, code, 0, 0, 0);
+        Native.key(KeyEvent.ACTION_UP, code, 0, 0, 0);
+    }
+
+    @Override public void surfaceCreated(SurfaceHolder h) {}
+    @Override public void surfaceChanged(SurfaceHolder h, int format, int width, int height) {
+        Native.surface(h.getSurface(), width, height);
+    }
+    @Override public void surfaceDestroyed(SurfaceHolder h) { Native.surface(null, 0, 0); }
+
+    @Override public boolean onTouch(View v, MotionEvent e) {
+        int action = e.getActionMasked(), i = e.getActionIndex(), n = e.getPointerCount();
+        switch (action) {
+        case MotionEvent.ACTION_MOVE:
+            for (int k = 0; k < n; k++) Native.touch(2, e.getPointerId(k), e.getX(k), e.getY(k), k < n - 1);
+            break;
+        case MotionEvent.ACTION_DOWN:
+        case MotionEvent.ACTION_POINTER_DOWN: Native.touch(0, e.getPointerId(i), e.getX(i), e.getY(i), false); break;
+        case MotionEvent.ACTION_UP:
+        case MotionEvent.ACTION_POINTER_UP: Native.touch(1, e.getPointerId(i), e.getX(i), e.getY(i), false); break;
+        case MotionEvent.ACTION_CANCEL: Native.touch(3, e.getPointerId(0), e.getX(), e.getY(), false); break;
+        default: return false;
+        }
+        return true;
+    }
+
+    /** Volume and power stay the phone's; the rest of a keyboard is for the guest. */
+    @Override public boolean dispatchKeyEvent(KeyEvent e) {
+        int code = e.getKeyCode();
+        if (e.isSystem() || Native.state() != Native.SHOWN) return super.dispatchKeyEvent(e);
+        Native.key(e.getAction(), code, e.getScanCode(), e.getMetaState(), e.getRepeatCount());
+        return true;
+    }
+}

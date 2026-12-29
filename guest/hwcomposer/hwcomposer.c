@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <sys/un.h>
 #include <system/graphics.h>
@@ -26,6 +27,8 @@
 
 #define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+
+#include "droidbox_phone.h"
 
 #define DISPLAY 1
 #define CONFIG 1
@@ -54,6 +57,14 @@ struct composer {
     int sock;
     int64_t retry_at;
     uint32_t sequence;
+    /* on an Android phone */
+    int phone;
+    uint32_t answered; /* the last frame that the window has shown */
+    _Atomic int found; /* a new connection, -1: none */
+    struct { buffer_handle_t handle; uint64_t mark; AHardwareBuffer *buffer; } slot[DBX_PHONE_SLOTS];
+    uint32_t next_slot;
+    HWC2_PFN_REFRESH refresh;
+    hwc2_callback_data_t refresh_data;
     _Atomic uint64_t shown, dropped;
 };
 
@@ -138,6 +149,129 @@ static void host_show(struct composer *c, const struct dbx_buffer *b) {
     c->shown++;
 }
 
+/* --- the window on an Android phone: buffers go there without being copied --------------------- */
+
+static void phone_refresh(struct composer *c) {
+    pthread_mutex_lock(&c->lock);
+    HWC2_PFN_REFRESH f = c->refresh;
+    hwc2_callback_data_t data = c->refresh_data;
+    pthread_mutex_unlock(&c->lock);
+    if (f) f(data, DISPLAY);
+}
+
+/* Frames only come when something changes, so a window that opens has to ask for the first one. */
+static void *phone_connect_thread(void *arg) {
+    struct composer *c = arg;
+    for (;; usleep(300000)) {
+        int known = c->sock;
+        if (known >= 0) { /* a window that closes is noticed by the next frame, so there has to be one */
+            struct pollfd p = {.fd = known};
+            if (poll(&p, 1, 1000) == 1 && c->sock == known) phone_refresh(c);
+            continue;
+        }
+        if (c->found >= 0) continue;
+        int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        struct sockaddr_un a = {.sun_family = AF_UNIX, .sun_path = HOST_DIR DBX_DISPLAY_SOCKET};
+        if (s < 0 || connect(s, (struct sockaddr *)&a, sizeof(a))) {
+            if (s >= 0) close(s);
+            continue;
+        }
+        ALOGI("connected to the window");
+        c->found = s;
+        phone_refresh(c);
+    }
+    return NULL;
+}
+
+/* The same address may later be another buffer; its numbers and files tell. */
+static uint64_t handle_mark(buffer_handle_t h) {
+    uint64_t m = 14695981039346656037ull;
+    for (int i = 0; i < h->numFds; i++) {
+        struct stat s;
+        m = (m ^ (h->data[i] >= 0 && !fstat(h->data[i], &s) ? s.st_ino : 0)) * 1099511628211ull;
+    }
+    for (int i = 0; i < h->numInts; i++) m = (m ^ (uint32_t)h->data[h->numFds + i]) * 1099511628211ull;
+    return m;
+}
+
+static void phone_forget(struct composer *c) {
+    for (int i = 0; i < DBX_PHONE_SLOTS; i++) {
+        if (c->slot[i].buffer) g_ahb.release(c->slot[i].buffer);
+        memset(&c->slot[i], 0, sizeof(c->slot[i]));
+    }
+}
+
+static void phone_lost(struct composer *c) {
+    phone_forget(c);
+    host_disconnect(c);
+}
+
+/* Waits until the window has shown a frame. */
+static int phone_wait(struct composer *c, uint32_t sequence) {
+    int64_t deadline = now_ns() + 1000000000;
+    while ((int32_t)(sequence - c->answered) > 0) {
+        int left = (int)((deadline - now_ns()) / 1000000);
+        struct pollfd p = {.fd = c->sock, .events = POLLIN};
+        struct dbx_frame_done done;
+        if (left <= 0 || TEMP_FAILURE_RETRY(poll(&p, 1, left)) <= 0 ||
+            TEMP_FAILURE_RETRY(recv(c->sock, &done, sizeof(done), 0)) != (ssize_t)sizeof(done))
+            return -1;
+        c->answered = done.sequence;
+    }
+    return 0;
+}
+
+static void phone_show(struct composer *c, buffer_handle_t h, int fence) {
+    if (c->sock < 0) {
+        c->sock = atomic_exchange(&c->found, -1);
+        c->answered = c->sequence;
+    }
+    if (c->sock < 0) {
+        c->dropped++;
+        return;
+    }
+    uint64_t mark = handle_mark(h);
+    uint32_t i = 0, fresh = 0;
+    while (i < DBX_PHONE_SLOTS && (c->slot[i].handle != h || c->slot[i].mark != mark)) i++;
+    if (i == DBX_PHONE_SLOTS) {
+        AHardwareBuffer *b = ahb_wrap(h, c->width, c->height, HAL_PIXEL_FORMAT_RGBA_8888,
+                                      AHB_SCREEN);
+        if (!b) {
+            ALOGE("the picture's buffer cannot be shared");
+            c->dropped++;
+            return;
+        }
+        i = c->next_slot++ % DBX_PHONE_SLOTS;
+        fresh = 1;
+        if (c->slot[i].buffer) g_ahb.release(c->slot[i].buffer);
+        c->slot[i].handle = h;
+        c->slot[i].mark = mark;
+        c->slot[i].buffer = b;
+    }
+    struct dbx_phone_frame f = {DBX_PHONE_MAGIC, ++c->sequence, c->width, c->height, i, fresh};
+    struct iovec io = {&f, sizeof(f)};
+    union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } u;
+    memset(&u, 0, sizeof(u));
+    struct msghdr m = {.msg_iov = &io, .msg_iovlen = 1};
+    if (fence >= 0) {
+        m.msg_control = u.buf;
+        m.msg_controllen = sizeof(u.buf);
+        struct cmsghdr *k = CMSG_FIRSTHDR(&m);
+        k->cmsg_level = SOL_SOCKET;
+        k->cmsg_type = SCM_RIGHTS;
+        k->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(k), &fence, sizeof(int));
+    }
+    /* SurfaceFlinger draws into the oldest of its three buffers next: the one before the frame that is waited for
+     * here, which the window has let go of when it shows that frame. */
+    if (TEMP_FAILURE_RETRY(sendmsg(c->sock, &m, MSG_NOSIGNAL)) != (ssize_t)sizeof(f) ||
+        (fresh && g_ahb.send(c->slot[i].buffer, c->sock)) || phone_wait(c, f.sequence - 1)) {
+        phone_lost(c);
+        return;
+    }
+    c->shown++;
+}
+
 /* --- vsync --------------------------------------------------------------------------------- */
 
 static void *vsync_thread(void *arg) {
@@ -170,6 +304,11 @@ static int32_t register_callback(hwc2_device_t *d, int32_t what, hwc2_callback_d
         c->vsync = (HWC2_PFN_VSYNC)f;
         c->vsync_data = data;
         pthread_cond_signal(&c->vsync_changed);
+        pthread_mutex_unlock(&c->lock);
+    } else if (what == HWC2_CALLBACK_REFRESH) {
+        pthread_mutex_lock(&c->lock);
+        c->refresh = (HWC2_PFN_REFRESH)f;
+        c->refresh_data = data;
         pthread_mutex_unlock(&c->lock);
     } else if (what == HWC2_CALLBACK_HOTPLUG && f) {
         ((HWC2_PFN_HOTPLUG)f)(data, DISPLAY, HWC2_CONNECTION_CONNECTED);
@@ -279,6 +418,13 @@ static int32_t set_target(hwc2_device_t *d, hwc2_display_t id, buffer_handle_t t
 static int32_t present(hwc2_device_t *d, hwc2_display_t id, int32_t *fence) {
     CHECK_DISPLAY(id);
     struct composer *c = self(d);
+    if (c->phone) {
+        if (c->target) phone_show(c, c->target, c->target_fence);
+        if (c->target_fence >= 0) close(c->target_fence);
+        c->target_fence = -1;
+        *fence = -1;
+        return HWC2_ERROR_NONE;
+    }
     if (c->target_fence >= 0) {
         struct pollfd p = {.fd = c->target_fence, .events = POLLIN};
         if (TEMP_FAILURE_RETRY(poll(&p, 1, 3000)) == 0) ALOGE("the picture was not finished in 3 s");
@@ -547,7 +693,15 @@ static int hwc_open(const hw_module_t *m, const char *name, hw_device_t **out) {
     c.dpi = property_int("ro.boot.redroid_dpi", 160);
     c.period = 1000000000LL / property_int("ro.boot.droidbox_fps", 60);
     c.sock = c.target_fence = -1;
+    c.found = -1;
+    char mode[PROP_VALUE_MAX] = "";
+    __system_property_get("ro.boot.redroid_gpu_mode", mode);
+    c.phone = !strcmp(mode, "phone");
     pthread_t t;
+    if (c.phone) {
+        if (pthread_create(&t, NULL, phone_connect_thread, &c)) return -ENOMEM;
+        pthread_detach(t);
+    }
     if (pthread_create(&t, NULL, vsync_thread, &c)) return -ENOMEM;
     pthread_detach(t);
     *out = &c.base.common;
