@@ -58,6 +58,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         all.addView(screen);
         all.addView(text);
         setContentView(all);
+        getWindow().setDecorFitsSystemWindows(false); // the guest draws the bars
         WindowManager.LayoutParams p = getWindow().getAttributes();
         p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         getWindow().setAttributes(p);

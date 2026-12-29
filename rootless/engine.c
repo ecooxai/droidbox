@@ -546,6 +546,8 @@ static long socket_call(long nr, long fd, const struct sockaddr_un *a, long size
         memcpy(b, a, size);
         if (six) b[18] = b[19] = 0xff; /* ::ffff:127.0.0.1 */
         ip[0] = 127; ip[1] = ip[2] = 0; ip[3] = 1;
+        /* As root it also wants port 5037 and ends without it, but an adb of the host may have that. Nobody uses it: any port does. */
+        if (b[2] == 5037 >> 8 && b[3] == (5037 & 255)) b[2] = b[3] = 0;
         return dbx_call(nr, fd, (long)b, size, 0, 0, 0);
     }
     if (size <= 3 || a->sun_family != AF_UNIX || (a->sun_path[0] && a->sun_path[0] != '/')) return dbx_call(nr, fd, (long)a, size, 0, 0, 0);

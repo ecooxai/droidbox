@@ -13,5 +13,6 @@ mkdir -p "$R"
 c=$(docker create --platform "$PLATFORM" "$IMAGE" x); trap 'docker rm "$c" >/dev/null' EXIT
 docker export "$c" | tar -x -C "$R" --no-same-owner --exclude=.dockerenv
 chmod -R u+rwX "$R"
+[ "$DBX_ARCH" != arm64 ] || "$DBX_REPO/rootless/media64.sh" "$R"
 "$DBX_REPO/rootless/prepare.sh" "$R" "$@"
 echo "built $R, $(du -sm "$R" | cut -f1) MB"

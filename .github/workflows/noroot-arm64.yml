@@ -1,0 +1,27 @@
+# Boots the Android 11 of the no-root app on an arm64 machine, from the apps in a (draft) release.
+name: No-root arm64
+on:
+  push:
+    branches: [ci-arm64-noroot]
+jobs:
+  run:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix: { kind: [noroot, noroot-lite] }
+    permissions:
+      contents: write # drafts are only visible to those who may write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -yq adb unzip
+      - name: Get the app and Firefox
+        run: |
+          gh release download "$(cat tests/ci_release)" -p "droidbox-${{ matrix.kind }}-android-arm64.apk"
+          gh release download "$(cat tests/ci_release)" -p FirefoxNightly-arm64.apk
+      - run: bash tests/ci_noroot.sh "droidbox-${{ matrix.kind }}-android-arm64.apk" out FirefoxNightly-arm64.apk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "out-${{ matrix.kind }}", path: out }
